@@ -10,7 +10,7 @@ const outline = @import("commands/outline.zig");
 const query = @import("commands/query.zig");
 const slice = @import("commands/slice.zig");
 
-const version = "0.0.0";
+const version = "0.0.1";
 
 /// Parses the arguments and runs the verb they name.
 ///
