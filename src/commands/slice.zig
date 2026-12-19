@@ -46,7 +46,8 @@ pub fn run(arena: Allocator, io: std.Io, command: cli.Slice) common.RunError!u8 
         return common.reportResolveFailure(
             arena,
             io,
-            &tree,
+            &opened.source,
+            opened.actual_format,
             command.file,
             command.addr,
             "slice",
@@ -63,21 +64,19 @@ pub fn run(arena: Allocator, io: std.Io, command: cli.Slice) common.RunError!u8 
     // lie about what the address covers.
     if (command.raw and !command.global.json) return writeExact(io, content[span.start..span.end]);
 
-    var cut = span.end;
-    if (!command.raw) {
-        const budget_bytes = common.budgetBytes(command.global);
-        cut = fitToLines(index, content, span, budget_bytes);
-        // Budget exception: show the first atom whole rather than nothing.
-        if (cut == span.start and span.end > span.start) {
-            cut = firstAtomEnd(index, content, span);
-        }
-    }
+    const budget_bytes = common.budgetBytes(command.global);
+    const plan = plannedCut(index, content, span, budget_bytes, command.raw);
+    const cut = plan.end;
     const printed = content[span.start..cut];
     const truncated = cut < span.end;
-    const remainder: ?Address = if (truncated)
-        remainderAddress(index, span, resolved.unit.addr, cut)
+    const remainder: ?Address = if (!truncated)
+        null
+    else if (plan.mid_atom)
+        // A byte range names the exact remainder of a cut atom, so the
+        // continuation round-trips without reprinting what was shown.
+        .{ .byte = .{ .start = cut, .end = span.end } }
     else
-        null;
+        remainderAddress(index, span, resolved.unit.addr, cut);
 
     if (command.global.json) {
         const next: ?output.Next = if (remainder) |next_addr| .{
@@ -111,10 +110,8 @@ pub fn run(arena: Allocator, io: std.Io, command: cli.Slice) common.RunError!u8 
     try Source.writeEscaped(stdout, printed);
     if (remainder) |next_addr| {
         if (printed.len > 0) try stdout.writeByte('\n');
-        try stdout.print("# truncated {d} bytes . next: {s}\n", .{
-            span.end - cut,
-            try common.nextCommand(arena, command.file, next_addr),
-        });
+        const command_text = try common.nextCommand(arena, command.file, next_addr);
+        try writeMarker(stdout, span, cut, plan.mid_atom, command_text);
     }
     try stdout.flush();
     return 0;
@@ -144,6 +141,62 @@ fn clampSpan(span: unit.Span, length: u64) unit.Span {
     };
 }
 
+/// Where a slice's payload ends and whether the cut landed inside one atom.
+const Cut = struct {
+    /// Exclusive end of the printed bytes.
+    end: u64,
+    /// Whether `end` falls inside the first line rather than on a boundary.
+    mid_atom: bool,
+};
+
+/// Returns the cut for `span` under `budget_bytes`.
+///
+/// `raw` keeps the whole span: the escape hatch exists to get exact bytes.
+/// Otherwise whole lines are kept while they fit. When the first atom alone
+/// exceeds the budget it is cut at exactly `budget_bytes`, the documented
+/// exception that keeps one atom visible instead of printing nothing.
+fn plannedCut(
+    index: Source.LineIndex,
+    content: []const u8,
+    span: unit.Span,
+    budget_bytes: u64,
+    raw: bool,
+) Cut {
+    if (raw or span.end - span.start <= budget_bytes) {
+        return .{ .end = span.end, .mid_atom = false };
+    }
+    const cut = fitToLines(index, content, span, budget_bytes);
+    if (cut != span.start) return .{ .end = cut, .mid_atom = false };
+    const atom_end = firstAtomEnd(index, content, span);
+    if (atom_end - span.start <= budget_bytes) {
+        return .{ .end = atom_end, .mid_atom = false };
+    }
+    return .{ .end = span.start + budget_bytes, .mid_atom = true };
+}
+
+/// Writes the truncation marker: what is left and the command that fetches
+/// it. A cut inside one atom also names the atom's total size.
+fn writeMarker(
+    writer: *std.Io.Writer,
+    span: unit.Span,
+    cut: u64,
+    mid_atom: bool,
+    command_text: []const u8,
+) std.Io.Writer.Error!void {
+    if (mid_atom) {
+        try writer.print("# truncated {d} bytes of {d} . next: {s}\n", .{
+            span.end - cut,
+            span.end - span.start,
+            command_text,
+        });
+    } else {
+        try writer.print("# truncated {d} bytes . next: {s}\n", .{
+            span.end - cut,
+            command_text,
+        });
+    }
+}
+
 /// Returns the end of the last whole line that fits in `budget_bytes` from
 /// `span.start`, or `span.start` when not even one line fits.
 ///
@@ -171,6 +224,83 @@ fn fitToLines(
         if (cut >= span.end) break;
     }
     return cut;
+}
+
+test "a single long atom is cut at the budget with a byte continuation" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const content = try arena.alloc(u8, 10 * 1024);
+    @memset(content, 'x');
+    const index = try Source.LineIndex.init(arena, content);
+    const span: unit.Span = .{
+        .start = 0,
+        .end = @intCast(content.len),
+        .line_start = 1,
+        .line_end = 1,
+    };
+
+    const plan = plannedCut(index, content, span, 8 * 1024, false);
+    try std.testing.expectEqual(@as(u64, 8 * 1024), plan.end);
+    try std.testing.expect(plan.mid_atom);
+
+    const next: Address = .{ .byte = .{ .start = plan.end, .end = span.end } };
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try next.format(&text.writer);
+    try std.testing.expectEqualStrings("B8192-10240", text.written());
+
+    var marker: std.Io.Writer.Allocating = .init(arena);
+    try writeMarker(
+        &marker.writer,
+        span,
+        plan.end,
+        plan.mid_atom,
+        "scry slice f 'B8192-10240'",
+    );
+    try std.testing.expectEqualStrings(
+        "# truncated 2048 bytes of 10240 . next: scry slice f 'B8192-10240'\n",
+        marker.written(),
+    );
+}
+
+test "a multi-line span still cuts at a line boundary" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const content = "aaaa\nbbbb\ncccc\n";
+    const index = try Source.LineIndex.init(arena, content);
+    const span: unit.Span = .{
+        .start = 0,
+        .end = content.len,
+        .line_start = 1,
+        .line_end = 4,
+    };
+
+    const plan = plannedCut(index, content, span, 6, false);
+    try std.testing.expectEqual(@as(u64, 5), plan.end);
+    try std.testing.expect(!plan.mid_atom);
+}
+
+test "raw keeps the whole span" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const content = try arena.alloc(u8, 10 * 1024);
+    @memset(content, 'x');
+    const index = try Source.LineIndex.init(arena, content);
+    const span: unit.Span = .{
+        .start = 0,
+        .end = @intCast(content.len),
+        .line_start = 1,
+        .line_end = 1,
+    };
+
+    const plan = plannedCut(index, content, span, 8 * 1024, true);
+    try std.testing.expectEqual(span.end, plan.end);
+    try std.testing.expect(!plan.mid_atom);
 }
 
 /// Returns the end of the first atom, one whole line, capped at `span.end`.

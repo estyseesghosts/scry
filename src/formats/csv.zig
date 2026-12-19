@@ -118,7 +118,12 @@ pub fn buildRoot(arena: Allocator, src: *const Source) BuildError!Unit {
             if (layout.header != null) continue;
         }
         const line_span = index.span(line);
-        const split = try splitRow(arena, lineText(text, line_span), layout.delimiter.byte(), &cells);
+        const split = try splitRow(
+            arena,
+            lineText(text, line_span),
+            layout.delimiter.byte(),
+            &cells,
+        );
         if (split.valid and split.count == layout.columns) {
             try rows.append(arena, recordUnit(index, line_span, ordinal));
             ordinal += 1;
@@ -173,7 +178,12 @@ pub fn inferSchema(arena: Allocator, src: *const Source) SchemaError![]const Col
             if (layout.header != null) continue;
         }
         const line_span = index.span(line);
-        const split = try splitRow(arena, lineText(text, line_span), layout.delimiter.byte(), &cells);
+        const split = try splitRow(
+            arena,
+            lineText(text, line_span),
+            layout.delimiter.byte(),
+            &cells,
+        );
         if (!split.valid or split.count != layout.columns) continue;
         for (cells.items, 0..) |raw, column| {
             masks[column] = masks[column].merge(classify(raw));

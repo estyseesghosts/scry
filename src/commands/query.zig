@@ -610,10 +610,15 @@ test "text empty result prints zeroes" {
 }
 
 test "json renders the golden object in field order" {
-    try expectJson(sampleResult(), "lines.jsonl", "jsonl",
-        \\{"v":1,"path":"lines.jsonl","format":"jsonl","records":8,"bad_records":1,"matched":6,"count":6,"unique":{"values":[{"value":"user","count":4},{"value":"assistant","count":2}],"distinct":2,"overflowed":false},"range":{"min":5,"max":30,"numeric":4,"non_numeric":1},"nulls":{"nulls":1,"present":5},"groups":[{"value":"user","count":4},{"value":"assistant","count":2}],"overflowed":false}
-        \\
-    );
+    const expected =
+        "{\"v\":1,\"path\":\"lines.jsonl\",\"format\":\"jsonl\",\"records\":8," ++
+        "\"bad_records\":1,\"matched\":6,\"count\":6," ++
+        "\"unique\":{\"values\":[{\"value\":\"user\",\"count\":4}," ++
+        "{\"value\":\"assistant\",\"count\":2}],\"distinct\":2,\"overflowed\":false}," ++
+        "\"range\":{\"min\":5,\"max\":30,\"numeric\":4,\"non_numeric\":1}," ++
+        "\"nulls\":{\"nulls\":1,\"present\":5},\"groups\":[{\"value\":\"user\"," ++
+        "\"count\":4},{\"value\":\"assistant\",\"count\":2}],\"overflowed\":false}\n";
+    try expectJson(sampleResult(), "lines.jsonl", "jsonl", expected);
 }
 
 test "json empty result renders nulls and an empty group list" {
@@ -628,10 +633,11 @@ test "json empty result renders nulls and an empty group list" {
         .groups = &.{},
         .overflowed = false,
     };
-    try expectJson(empty, "empty.jsonl", "jsonl",
-        \\{"v":1,"path":"empty.jsonl","format":"jsonl","records":0,"bad_records":0,"matched":0,"count":null,"unique":null,"range":null,"nulls":null,"groups":[],"overflowed":false}
-        \\
-    );
+    const expected =
+        "{\"v\":1,\"path\":\"empty.jsonl\",\"format\":\"jsonl\",\"records\":0," ++
+        "\"bad_records\":0,\"matched\":0,\"count\":null,\"unique\":null," ++
+        "\"range\":null,\"nulls\":null,\"groups\":[],\"overflowed\":false}\n";
+    try expectJson(empty, "empty.jsonl", "jsonl", expected);
 }
 
 test "json escapes paths and values" {

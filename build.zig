@@ -20,6 +20,7 @@ pub fn build(b: *std.Build) void {
     // the 8-bit PCRE2 library, like the regex test root.
     exe.root_module.link_libc = true;
     exe.root_module.linkSystemLibrary("pcre2-8", .{});
+    addTreeSitterSources(b, exe.root_module);
     b.installArtifact(exe);
 
     const zig_files = collectZigFiles(b, &.{ "src", "tests", "tools" });
@@ -64,6 +65,9 @@ pub fn build(b: *std.Build) void {
             test_module.link_libc = true;
             test_module.linkSystemLibrary("pcre2-8", .{});
         }
+        // The tree-sitter wrapper is the one root that calls the vendored
+        // runtime and grammar C code.
+        if (needsTreeSitter(file)) addTreeSitterSources(b, test_module);
         const unit_tests = b.addTest(.{ .root_module = test_module });
         const run_unit_tests = b.addRunArtifact(unit_tests);
         test_step.dependOn(&run_unit_tests.step);
@@ -93,6 +97,83 @@ pub fn build(b: *std.Build) void {
 fn needsPcre2(file: []const u8) bool {
     return std.mem.eql(u8, file, "src/search/regex.zig");
 }
+
+/// Returns whether `file`, used as a test root, needs the tree-sitter C code.
+///
+/// The wrapper calls the runtime, the grammar table declares every grammar's
+/// entry point, and the format dispatcher and the composition root reach both
+/// through the code adapter.
+fn needsTreeSitter(file: []const u8) bool {
+    const roots = [_][]const u8{
+        "src/TreeSitter.zig",
+        "src/grammars.zig",
+        "src/format.zig",
+        "src/main.zig",
+    };
+    for (roots) |root| {
+        if (std.mem.eql(u8, file, root)) return true;
+    }
+    return false;
+}
+
+/// Adds the vendored tree-sitter runtime and grammar C sources to `module`.
+///
+/// The runtime's own `build.zig` installs a library artifact but exports no
+/// module, so a package dependency would leave nothing to import: the C code
+/// is compiled from `deps/` directly instead. `lib.c` is the amalgamation of
+/// the runtime's `lib/src` sources, and each grammar is a generated
+/// `parser.c` plus, where the grammar has an external scanner, a
+/// `scanner.c`.
+fn addTreeSitterSources(b: *std.Build, module: *std.Build.Module) void {
+    module.link_libc = true;
+
+    module.addIncludePath(b.path("deps/tree-sitter/lib/include"));
+    module.addIncludePath(b.path("deps/tree-sitter/lib/src"));
+    module.addCSourceFiles(.{
+        .root = b.path("deps/tree-sitter/lib/src"),
+        .files = &.{"lib.c"},
+        .flags = &.{ "-std=c11", "-fvisibility=hidden" },
+    });
+    // The runtime's build.zig defines these for its own compilation; lib.c
+    // uses POSIX features that need them on Linux.
+    module.addCMacro("_POSIX_C_SOURCE", "200112L");
+    module.addCMacro("_DEFAULT_SOURCE", "");
+    module.addCMacro("_BSD_SOURCE", "");
+    module.addCMacro("_DARWIN_C_SOURCE", "");
+
+    // Every grammar's src directory is its own include path: parser.c
+    // includes its parser.h and tree_sitter/parser.h relative to it. The
+    // TypeScript and TSX scanners share ../../common/scanner.h, so that
+    // directory is on the path too, however the include is spelled.
+    const grammars = [_]Grammar{
+        .{ .root = "deps/tree-sitter-zig/src", .files = &.{"parser.c"} },
+        .{ .root = "deps/tree-sitter-c/src", .files = &.{"parser.c"} },
+        .{ .root = "deps/tree-sitter-rust/src", .files = &.{ "parser.c", "scanner.c" } },
+        .{ .root = "deps/tree-sitter-python/src", .files = &.{ "parser.c", "scanner.c" } },
+        .{
+            .root = "deps/tree-sitter-typescript/typescript/src",
+            .files = &.{ "parser.c", "scanner.c" },
+        },
+        .{ .root = "deps/tree-sitter-typescript/tsx/src", .files = &.{ "parser.c", "scanner.c" } },
+        .{ .root = "deps/tree-sitter-javascript/src", .files = &.{ "parser.c", "scanner.c" } },
+        .{ .root = "deps/tree-sitter-go/src", .files = &.{"parser.c"} },
+    };
+    module.addIncludePath(b.path("deps/tree-sitter-typescript/common"));
+    for (grammars) |grammar| {
+        module.addIncludePath(b.path(grammar.root));
+        module.addCSourceFiles(.{
+            .root = b.path(grammar.root),
+            .files = grammar.files,
+            .flags = &.{"-std=c11"},
+        });
+    }
+}
+
+/// One vendored grammar: its source directory and the C files to compile.
+const Grammar = struct {
+    root: []const u8,
+    files: []const []const u8,
+};
 
 /// Returns whether `file` can be compiled as a standalone test root.
 ///

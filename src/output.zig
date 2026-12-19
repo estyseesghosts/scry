@@ -61,6 +61,12 @@ pub const Envelope = struct {
     /// a summary instead of a unit's bytes, and for a slice that printed
     /// nothing.
     content: ?[]const u8 = null,
+    /// One-line caveat about the output, such as a recovered parse. Printed
+    /// as `# note: <text>` after the header in text mode and as `"note"`
+    /// immediately before `"next"` in JSON mode. Null when there is nothing
+    /// to say, and the output is then byte-identical to one from before the
+    /// field existed.
+    note: ?[]const u8 = null,
     /// First omitted unit and how to fetch it, when something was omitted.
     next: ?Next,
     /// Whether output was cut short.
@@ -88,6 +94,11 @@ pub fn renderText(envelope: Envelope, writer: *std.Io.Writer) std.Io.Writer.Erro
         envelope.file_lines,
         plural(envelope.file_lines, "line", "lines"),
     });
+    if (envelope.note) |note| {
+        try writer.writeAll("# note: ");
+        try writer.writeAll(note);
+        try writer.writeByte('\n');
+    }
 
     for (envelope.units, 0..) |item, index| {
         // The walk depth, when the selection carries it, is the true nesting:
@@ -106,8 +117,9 @@ pub fn renderText(envelope: Envelope, writer: *std.Io.Writer) std.Io.Writer.Erro
 /// Writes the versioned JSON envelope as one compact object and a newline.
 ///
 /// The field order is fixed: `v`, `path`, `format`, `file`, `shown`, `units`,
-/// `next`, `truncated`. There are no timestamps and no map iteration, so the
-/// same envelope always produces the same bytes.
+/// `content` and `note` when present, `next`, `truncated`. There are no
+/// timestamps and no map iteration, so the same envelope always produces the
+/// same bytes.
 pub fn renderJson(envelope: Envelope, writer: *std.Io.Writer) std.Io.Writer.Error!void {
     try writer.writeAll("{\"v\":1,\"path\":");
     try writeJsonString(writer, envelope.path);
@@ -130,6 +142,11 @@ pub fn renderJson(envelope: Envelope, writer: *std.Io.Writer) std.Io.Writer.Erro
     if (envelope.content) |content| {
         try writer.writeAll("\"content\":");
         try writeJsonString(writer, content);
+        try writer.writeByte(',');
+    }
+    if (envelope.note) |note| {
+        try writer.writeAll("\"note\":");
+        try writeJsonString(writer, note);
         try writer.writeByte(',');
     }
     try writer.writeAll("\"next\":");
@@ -596,6 +613,45 @@ test "unit costs match the rendered bytes" {
     var json_writer: std.Io.Writer = .fixed(&json);
     try renderJsonUnit(item, &json_writer);
     try std.testing.expectEqual(json_writer.buffered().len, unitJsonCost(item));
+}
+
+test "the note renders after the header and before next" {
+    var units = [_]Unit{
+        try testUnit("$.a", .field, "a", 0, 10, .{ .type_name = "string" }),
+    };
+    const envelope: Envelope = .{
+        .path = "broken.zig",
+        .format = "code",
+        .file_bytes = 10,
+        .file_lines = 1,
+        .units = &units,
+        .shown_bytes = 10,
+        .total_units = 1,
+        .note = "parse recovered; structure is approximate",
+        .next = .{
+            .addr = try address.parse("$.a"),
+            .command = "scry slice broken.zig '$.a'",
+        },
+        .truncated = true,
+    };
+    try expectText(envelope,
+        \\# broken.zig . code . 10 B . 1 line
+        \\# note: parse recovered; structure is approximate
+        \\$.a (string, 10 B)
+        \\# shown 1 of 1 units . 10 B of 10 B . next: scry slice broken.zig '$.a'
+        \\
+    );
+    try expectJson(
+        envelope,
+        "{\"v\":1,\"path\":\"broken.zig\",\"format\":\"code\"," ++
+            "\"file\":{\"bytes\":10,\"lines\":1}," ++
+            "\"shown\":{\"units\":1,\"bytes\":10}," ++
+            "\"units\":[{\"addr\":\"$.a\",\"kind\":\"string\",\"label\":\"a\"," ++
+            "\"lines\":[1,1],\"bytes\":10,\"children\":null}]," ++
+            "\"note\":\"parse recovered; structure is approximate\"," ++
+            "\"next\":{\"addr\":\"$.a\",\"command\":\"scry slice broken.zig '$.a'\"}," ++
+            "\"truncated\":true}\n",
+    );
 }
 
 test "renderText agrees the header noun with the line count" {

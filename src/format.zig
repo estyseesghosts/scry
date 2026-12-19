@@ -9,6 +9,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const binary = @import("formats/binary.zig");
+const code = @import("formats/code.zig");
 const csv = @import("formats/csv.zig");
 const json_tree = @import("formats/json_tree.zig");
 const jsonl = @import("formats/jsonl.zig");
@@ -43,8 +44,9 @@ pub const Format = enum {
 };
 
 /// Failures from building a root unit: allocation, a JSON scan error, or a
-/// format whose adapter has not landed yet.
-pub const BuildError = Allocator.Error || error{UnsupportedFormat} || json_tree.BuildError;
+/// code source whose extension names no vendored grammar.
+pub const BuildError = Allocator.Error || error{UnsupportedFormat} || json_tree.BuildError ||
+    code.BuildError;
 
 /// Minimum share of printable bytes, in percent, for valid UTF-8 to count as
 /// text rather than binary.
@@ -114,8 +116,8 @@ pub fn detect(path: []const u8, content: []const u8) Format {
 ///
 /// `format_override` wins over detection when it is not null. The returned
 /// unit and everything reachable from it live in `arena`; `src` must outlive
-/// them. Every format but code has an adapter; code returns
-/// `error.UnsupportedFormat` until its milestone lands.
+/// them. A code source whose extension names no vendored grammar returns
+/// `error.UnsupportedLanguage`.
 pub fn buildRoot(
     arena: Allocator,
     src: *const Source,
@@ -130,7 +132,7 @@ pub fn buildRoot(
         .csv => csv.buildRoot(arena, src),
         .log => log.buildRoot(arena, src),
         .transcript => transcript.buildRoot(arena, src),
-        .code => error.UnsupportedFormat,
+        .code => code.buildRoot(arena, src),
         .binary => binary.buildRoot(arena, src),
     };
 }
@@ -253,7 +255,7 @@ test "detect sniffs content when the extension is unknown" {
     }
 }
 
-test "buildRoot dispatches and rejects unimplemented formats" {
+test "buildRoot dispatches every format" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -298,7 +300,14 @@ test "buildRoot dispatches and rejects unimplemented formats" {
     try std.testing.expectEqual(unit.UnitKind.file, binary_root.kind);
     try std.testing.expectEqualStrings("png", binary_root.meta.type_name.?);
 
-    try std.testing.expectError(error.UnsupportedFormat, buildRoot(arena, &src, .code));
+    var code_src = try testSource(arena, "a.zig", "pub fn f() void {}\n");
+    const code_root = try buildRoot(arena, &code_src, null);
+    try std.testing.expectEqual(unit.UnitKind.file, code_root.kind);
+    try std.testing.expectEqualStrings("zig", code_root.meta.type_name.?);
+    try std.testing.expectEqual(@as(?u64, 1), code_root.meta.element_count);
+
+    // A code extension with no vendored grammar is reported, not guessed at.
+    try std.testing.expectError(error.UnsupportedLanguage, buildRoot(arena, &src, .code));
 }
 
 test "detect sniffs transcripts before the text fallback" {
@@ -312,6 +321,7 @@ test {
     // The adapter files live under `formats/`, so referencing them here is
     // what includes their tests when this file is the test root.
     _ = @import("formats/binary.zig");
+    _ = @import("formats/code.zig");
     _ = @import("formats/csv.zig");
     _ = @import("formats/json_tree.zig");
     _ = @import("formats/jsonl.zig");

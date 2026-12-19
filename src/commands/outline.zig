@@ -19,6 +19,25 @@ const common = @import("common.zig");
 
 const Unit = unit.Unit;
 
+test "recoveryNote only fires for a recovered parse" {
+    var root: Unit = .{
+        .addr = .{ .line = .{ .start = 1, .end = 2 } },
+        .kind = .file,
+        .label = "zig",
+        .span = .{ .start = 0, .end = 0, .line_start = 1, .line_end = 1 },
+        .meta = .{},
+        .children = .none,
+    };
+    try std.testing.expect(recoveryNote(root) == null);
+    root.meta.role = "user";
+    try std.testing.expect(recoveryNote(root) == null);
+    root.meta.role = "recovered";
+    try std.testing.expectEqualStrings(
+        "parse recovered; structure is approximate",
+        recoveryNote(root).?,
+    );
+}
+
 /// Runs `scry outline` and returns its exit code.
 ///
 /// One arena per command: `arena` owns the line index, the tree, the
@@ -54,7 +73,8 @@ pub fn run(arena: Allocator, io: std.Io, command: cli.Outline) common.RunError!u
             return common.reportResolveFailure(
                 arena,
                 io,
-                &tree,
+                &opened.source,
+                opened.actual_format,
                 command.file,
                 text,
                 "outline",
@@ -111,6 +131,7 @@ pub fn run(arena: Allocator, io: std.Io, command: cli.Outline) common.RunError!u
         .depths = selection.depths,
         .shown_bytes = selection.shown_bytes,
         .total_units = selection.total_units,
+        .note = recoveryNote(opened.root),
         .next = next,
         .truncated = selection.truncated,
     };
@@ -129,6 +150,18 @@ pub fn run(arena: Allocator, io: std.Io, command: cli.Outline) common.RunError!u
         try noteOverBudget(arena, io, command.file, selection, budget_bytes);
     }
     return 0;
+}
+
+/// Returns the caveat to print when the code adapter recovered from a parse
+/// error, or null when the structure is exact.
+///
+/// Only `code` sets `Meta.role` today, to "recovered" when the tree-sitter
+/// tree contains an error; every other adapter leaves it null or uses it for
+/// a content role such as "user", which is not a caveat.
+fn recoveryNote(root: Unit) ?[]const u8 {
+    const role = root.meta.role orelse return null;
+    if (!std.mem.eql(u8, role, "recovered")) return null;
+    return "parse recovered; structure is approximate";
 }
 
 /// Tells the user, on stderr, that the one shown unit exceeds the budget.

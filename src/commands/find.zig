@@ -78,7 +78,8 @@ pub fn run(arena: Allocator, io: std.Io, command: cli.Find) common.RunError!u8 {
             return common.reportResolveFailure(
                 arena,
                 io,
-                &tree,
+                &opened.source,
+                opened.actual_format,
                 command.file,
                 text,
                 "find",
@@ -208,6 +209,7 @@ pub fn run(arena: Allocator, io: std.Io, command: cli.Find) common.RunError!u8 {
             budget_bytes,
             collected.truncated,
             collected.next,
+            collected.partial,
         );
     } else {
         try writeMatches(
@@ -217,6 +219,7 @@ pub fn run(arena: Allocator, io: std.Io, command: cli.Find) common.RunError!u8 {
             collected.matches,
             collected.truncated,
             collected.next,
+            collected.partial,
         );
     }
     try stdout.flush();
@@ -247,17 +250,28 @@ const Found = struct {
     rendered: []const u8,
 };
 
+/// Byte counts behind a cut inside one atom, for the footer.
+const Partial = struct {
+    /// Bytes of the atom left out.
+    omitted: u64,
+    /// Bytes of the atom in total.
+    total: u64,
+};
+
 /// What one merged search pass produced.
 const Collected = struct {
     matches: []const Found,
     truncated: bool,
     next: ?Address,
+    /// Set when `next` continues inside a cut atom rather than after it.
+    partial: ?Partial,
     matched_any: bool,
 
     const empty: Collected = .{
         .matches = &.{},
         .truncated = false,
         .next = null,
+        .partial = null,
         .matched_any = false,
     };
 };
@@ -287,6 +301,7 @@ fn collect(
     var last_printed: u32 = 0;
     var truncated = false;
     var next: ?Address = null;
+    var partial: ?Partial = null;
     var matched_any = false;
 
     while (true) {
@@ -326,28 +341,50 @@ fn collect(
         });
         shown_bytes += rendered.text.len;
         last_printed = rendered.lines_through;
+        if (rendered.cut) |line_cut| {
+            // The kept line was cut: the remainder, not a later match, is
+            // what comes next.
+            truncated = true;
+            next = .{ .byte = line_cut.next };
+            partial = .{ .omitted = line_cut.omitted, .total = line_cut.total };
+            break;
+        }
     }
 
     return .{
         .matches = try matches.toOwnedSlice(arena),
         .truncated = truncated,
         .next = next,
+        .partial = partial,
         .matched_any = matched_any,
     };
 }
+
+/// A cut inside one match line, continuing at `next`.
+const LineCut = struct {
+    /// The unprinted remainder of the line, as a byte range.
+    next: address.Range,
+    /// Bytes of the line left out.
+    omitted: u64,
+    /// Bytes of the line in total.
+    total: u64,
+};
 
 /// A rendered match block and the last line it printed.
 const Rendered = struct {
     text: []const u8,
     lines_through: u32,
+    /// Set when the match line itself was cut at the budget.
+    cut: ?LineCut = null,
 };
 
 /// Renders one match line with its surrounding context.
 ///
 /// Lines already printed by an earlier match are skipped, except the match
 /// line itself, which is always printed so every match is visible. Context is
-/// added only while the block is under `limit` bytes; the match line is never
-/// cut. The returned text is allocated in `arena`.
+/// added only while the block is under `limit` bytes. A match line longer
+/// than what is left is cut at the budget and reported in `cut`, so its
+/// remainder stays reachable. The returned text is allocated in `arena`.
 fn renderOne(
     arena: Allocator,
     index: Source.LineIndex,
@@ -379,8 +416,23 @@ fn renderOne(
         printed = @intCast(before);
     }
 
-    try writeMatchLine(&out.writer, addr_text, match_line, lineText(index, content, match_line));
+    const matched = lineText(index, content, match_line);
+    try out.writer.print("{s} L{d}: ", .{ addr_text, match_line });
+    // Leave room for the newline so the block itself stays inside the budget.
+    const line_budget = (limit -| out.written().len) -| 1;
+    const shown = try writeBoundedText(&out.writer, matched, line_budget);
+    try out.writer.writeByte('\n');
     printed = @max(printed, match_line);
+
+    var cut: ?LineCut = null;
+    if (shown) |shown_bytes| {
+        const line_span = index.span(match_line);
+        cut = .{
+            .next = .{ .start = line_span.start + shown_bytes, .end = line_span.end },
+            .omitted = matched.len - shown_bytes,
+            .total = matched.len,
+        };
+    }
 
     var after: u64 = @as(u64, match_line) + 1;
     while (after <= last_line) : (after += 1) {
@@ -394,19 +446,27 @@ fn renderOne(
         printed = @intCast(after);
     }
 
-    return .{ .text = out.written(), .lines_through = printed };
+    return .{ .text = out.written(), .lines_through = printed, .cut = cut };
 }
 
-/// Writes `ADDR L<line>: <text>` for a match.
-fn writeMatchLine(
+/// Writes at most `max_source_bytes` of `text`, escaped, and returns the
+/// number written when it was cut, or null when all of it fit.
+///
+/// The cap is on source bytes, so the escaped form can be longer when control
+/// bytes expand; the cap bounds one atom, it does not promise an exact output
+/// size.
+fn writeBoundedText(
     writer: *std.Io.Writer,
-    addr_text: []const u8,
-    line: u32,
     text: []const u8,
-) std.Io.Writer.Error!void {
-    try writer.print("{s} L{d}: ", .{ addr_text, line });
-    try Source.writeEscaped(writer, text);
-    try writer.writeByte('\n');
+    max_source_bytes: u64,
+) std.Io.Writer.Error!?u64 {
+    if (@as(u64, text.len) <= max_source_bytes) {
+        try Source.writeEscaped(writer, text);
+        return null;
+    }
+    const shown: usize = @intCast(max_source_bytes);
+    try Source.writeEscaped(writer, text[0..shown]);
+    return max_source_bytes;
 }
 
 /// Writes an indented context line, `  L<line>: <text>`.
@@ -487,9 +547,10 @@ fn writeMatches(
     matches: []const Found,
     truncated: bool,
     next: ?Address,
+    partial: ?Partial,
 ) common.RunError!void {
     for (matches) |item| try stdout.writeAll(item.rendered);
-    try writeFooter(stdout, arena, doc.file, truncated, next);
+    try writeFooter(stdout, arena, doc.file, truncated, next, partial);
 }
 
 /// Writes the grouped text form: `ADDR (n matches)` and one snippet line per
@@ -502,33 +563,52 @@ fn writeRollup(
     budget_bytes: u64,
     truncated_in: bool,
     next_in: ?Address,
+    partial_in: ?Partial,
 ) common.RunError!Summary {
     var shown: u64 = 0;
     var truncated = truncated_in;
     var next = next_in;
+    var partial = partial_in;
 
     for (groups, 0..) |group, position| {
+        const remaining = budget_bytes -| shown;
         var block: std.Io.Writer.Allocating = .init(arena);
         try block.writer.print("{s} ({d} {s})\n", .{
             group.addr_text,
             group.count,
             matchNoun(group.count),
         });
-        try writeContextLine(
-            &block.writer,
-            group.first_line,
-            lineText(doc.index, doc.bytes, group.first_line),
-        );
+        try block.writer.print("  L{d}: ", .{group.first_line});
+        const snippet = lineText(doc.index, doc.bytes, group.first_line);
+        const snippet_budget = (remaining -| block.written().len) -| 1;
+        const cut = try writeBoundedText(&block.writer, snippet, snippet_budget);
+        try block.writer.writeByte('\n');
         const text = block.written();
-        if (position != 0 and shown + text.len > budget_bytes) {
+        if (position != 0 and text.len > remaining) {
             truncated = true;
             if (next == null) next = lineAddress(group.first_line);
             break;
         }
         try stdout.writeAll(text);
         shown += text.len;
+        if (cut) |shown_source| {
+            truncated = true;
+            // Keep the next address and its byte counts paired: an earlier
+            // cut already set both, and this one only fills an empty slot.
+            if (next == null) {
+                const line_span = doc.index.span(group.first_line);
+                next = .{
+                    .byte = .{
+                        .start = line_span.start + shown_source,
+                        .end = line_span.end,
+                    },
+                };
+                partial = .{ .omitted = snippet.len - shown_source, .total = snippet.len };
+            }
+            break;
+        }
     }
-    try writeFooter(stdout, arena, doc.file, truncated, next);
+    try writeFooter(stdout, arena, doc.file, truncated, next, partial);
     return .{ .shown_bytes = shown, .truncated = truncated, .next = next };
 }
 
@@ -587,18 +667,29 @@ const Summary = struct {
 };
 
 /// Writes the one-line truncation footer, and nothing when all was shown.
+///
+/// `partial` adds the byte counts when the next address continues inside a
+/// cut atom instead of starting after it.
 fn writeFooter(
     stdout: *std.Io.Writer,
     arena: Allocator,
     file: []const u8,
     truncated: bool,
     next: ?Address,
+    partial: ?Partial,
 ) common.RunError!void {
     if (!truncated) return;
     const addr = next orelse return;
-    try stdout.print("# truncated . next: {s}\n", .{
-        try common.nextCommand(arena, file, addr),
-    });
+    const command_text = try common.nextCommand(arena, file, addr);
+    if (partial) |counts| {
+        try stdout.print("# truncated {d} bytes of {d} . next: {s}\n", .{
+            counts.omitted,
+            counts.total,
+            command_text,
+        });
+    } else {
+        try stdout.print("# truncated . next: {s}\n", .{command_text});
+    }
 }
 
 /// Reports a PCRE2 compile failure with its offset and caret snippet and
@@ -831,4 +922,28 @@ test "attribution keeps the deepest containing unit" {
     try std.testing.expectEqualStrings("second", (try attributor.unitAt(70)).label);
     // Past every span, the file root is still the fallback.
     try std.testing.expectEqualStrings("root", (try attributor.unitAt(200)).label);
+}
+
+test "a match line over the budget is cut with a byte continuation" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const content = try arena.alloc(u8, 5 + 9000);
+    @memcpy(content[0..5], "head\n");
+    @memset(content[5..], 'x');
+    const index = try Source.LineIndex.init(arena, content);
+    const limit: u64 = 1024;
+    const rendered = try renderOne(arena, index, content[0..], 2, "L1-9", 0, 0, limit);
+    const cut = rendered.cut orelse return error.TestUnexpectedResult;
+
+    const prefix: u64 = "L1-9 L2: ".len;
+    // One byte of the limit is the line's newline.
+    const shown = limit - prefix - 1;
+    try std.testing.expectEqual(limit, rendered.text.len);
+    try std.testing.expectEqual(@as(u64, 9000), cut.total);
+    try std.testing.expectEqual(@as(u64, 9000) - shown, cut.omitted);
+    const line_span = index.span(2);
+    try std.testing.expectEqual(line_span.start + shown, cut.next.start);
+    try std.testing.expectEqual(line_span.end, cut.next.end);
 }

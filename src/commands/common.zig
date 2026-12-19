@@ -254,13 +254,16 @@ fn linesUnit(addr: Address, span: unit.Span) Unit {
 
 /// Renders the diagnostic for a failed `resolve` and returns exit code 2.
 ///
-/// `verb` names the command in the suggested next command. Sibling and
-/// candidate hints come from `tree_diagnostics`, and are only as complete as
-/// the tree made them.
+/// `source` and `actual_format` are the already-open input, used to rebuild
+/// the document when the failed resolve consumed a lazy iterator. `verb`
+/// names the command in the suggested next command. Sibling, candidate and
+/// continuation hints come from `tree_diagnostics`, and the three-hint cap
+/// applies with siblings first and the suggested command last.
 pub fn reportResolveFailure(
     arena: Allocator,
     io: std.Io,
-    tree: *Tree,
+    source: *const Source,
+    actual_format: format.Format,
     file: []const u8,
     text: []const u8,
     verb: []const u8,
@@ -290,7 +293,7 @@ pub fn reportResolveFailure(
             diagnostic = diagnostic.withHint(hint);
         }
     } else if (tree_diagnostics.deepest) |deepest| {
-        if (try siblingsHint(arena, tree, deepest)) |hint| {
+        if (try siblingsHint(arena, source, actual_format, deepest)) |hint| {
             diagnostic = diagnostic.withHint(hint);
         }
     }
@@ -304,24 +307,51 @@ pub fn reportResolveFailure(
     return renderDiagnostic(io, diagnostic);
 }
 
+/// The most children a hint lists before eliding the rest.
+const siblings_max = 5;
+
 /// Lists the children of `deepest` as a hint, or null when it has none.
 ///
-/// Best effort: resolving again can fail on a spent lazy iterator, in which
-/// case the hint is simply dropped.
-fn siblingsHint(arena: Allocator, tree: *Tree, deepest: Address) RunError!?[]const u8 {
-    const resolved = tree.resolve(deepest, null) catch return null;
-    var holder = resolved.unit;
+/// A failed resolve may have consumed a single-pass lazy child iterator, so
+/// the document is rebuilt from `source` in the same arena and `deepest` is
+/// resolved again there. If that fails too, the root's children stand in:
+/// `deepest` is often the root's non-structural line address. Any failure
+/// after this point is silent on purpose, because the address error itself
+/// must still render.
+fn siblingsHint(
+    arena: Allocator,
+    source: *const Source,
+    actual_format: format.Format,
+    deepest: Address,
+) RunError!?[]const u8 {
+    const root_unit = format.buildRoot(arena, source, actual_format) catch return null;
+    var tree = Tree.init(arena, root_unit);
+    defer tree.deinit();
+
+    var target = tree.root();
+    if (tree.resolve(deepest, null)) |resolved| {
+        target = resolved.unit;
+    } else |_| {
+        // The longest valid prefix is the root itself.
+    }
+
+    var holder = target;
     var children = holder.children.iterate();
     var text: std.Io.Writer.Allocating = .init(arena);
     var count: usize = 0;
     while (children.next(arena) catch return null) |child| {
-        if (count == 5) {
+        if (count == siblings_max) {
             try text.writer.writeAll(", ...");
             break;
         }
         if (count != 0) try text.writer.writeAll(", ");
         try child.addr.format(&text.writer);
-        try text.writer.print(" ({s})", .{@tagName(child.kind)});
+        const kind = child.meta.type_name orelse @tagName(child.kind);
+        if (child.meta.element_count) |elements| {
+            try text.writer.print(" ({s}, {d})", .{ kind, elements });
+        } else {
+            try text.writer.print(" ({s})", .{kind});
+        }
         count += 1;
     }
     if (count == 0) return null;
@@ -397,4 +427,64 @@ test "nextCommand quotes the canonical address" {
         "scry slice notes.txt 'L12-20'",
         try nextCommand(arena, "notes.txt", addr),
     );
+}
+
+/// Returns a source over an arena-owned copy of `content` for a test.
+fn testSource(arena: Allocator, path: []const u8, content: []const u8) !Source {
+    return .{
+        .path_name = path,
+        .bom_len = 0,
+        .storage = .{ .owned = try arena.dupe(u8, content) },
+    };
+}
+
+test "a failed JSONL resolve still lists the deepest unit's children" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const content =
+        \\{"a": 1}
+        \\{"b": 2}
+        \\{"c": [1, 2, 3]}
+        \\
+    ;
+    const source = try testSource(arena, "lines.jsonl", content);
+    const root = try format.buildRoot(arena, &source, .jsonl);
+    var tree = Tree.init(arena, root);
+    defer tree.deinit();
+
+    var tree_diagnostics: Tree.Diagnostics = .{};
+    try std.testing.expectError(
+        error.NotFound,
+        tree.resolve(try address.parse("$[2].nope"), &tree_diagnostics),
+    );
+    // The failed resolve consumed the lazy root iterator, which is exactly
+    // why the hint must rebuild the document.
+    const deepest = tree_diagnostics.deepest.?;
+    const hint = (try siblingsHint(arena, &source, .jsonl, deepest)).?;
+    try std.testing.expect(std.mem.startsWith(u8, hint, "children here: "));
+    try std.testing.expect(std.mem.indexOf(u8, hint, "$[2].c (array)") != null);
+}
+
+test "a failed markdown heading resolve lists the top-level headings" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const source = try testSource(arena, "nested.md", "# One\n## Sub\n# Two\n");
+    const root = try format.buildRoot(arena, &source, .markdown);
+    var tree = Tree.init(arena, root);
+    defer tree.deinit();
+
+    var tree_diagnostics: Tree.Diagnostics = .{};
+    try std.testing.expectError(
+        error.NotFound,
+        tree.resolve(try address.parse("md:9"), &tree_diagnostics),
+    );
+    // The deepest address is the root's line address, not a heading, so the
+    // hint falls back to the root's children.
+    const hint = (try siblingsHint(arena, &source, .markdown, tree_diagnostics.deepest.?)).?;
+    try std.testing.expect(std.mem.indexOf(u8, hint, "md:1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hint, "md:2") != null);
 }

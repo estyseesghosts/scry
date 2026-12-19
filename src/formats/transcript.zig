@@ -140,7 +140,10 @@ pub fn buildRoot(arena: Allocator, src: *const Source) BuildError!Unit {
             .line_end = if (line_count == 0) 1 else line_count +| 1,
         },
         .meta = .{ .type_name = "transcript", .element_count = turn_count, .level = 0 },
-        .children = if (items.items.len == 0) .none else .{ .eager = try items.toOwnedSlice(arena) },
+        .children = if (items.items.len == 0)
+            .none
+        else
+            .{ .eager = try items.toOwnedSlice(arena) },
     };
 }
 
@@ -333,10 +336,19 @@ test "property: every turn address parses" {
         const line_count = random.intRangeAtMost(u32, 1, 8);
         for (0..line_count) |_| {
             if (random.uintLessThan(u8, 3) == 0) {
-                try document.appendSlice(gpa, body_samples[random.uintLessThan(usize, body_samples.len)]);
+                try document.appendSlice(
+                    gpa,
+                    body_samples[random.uintLessThan(usize, body_samples.len)],
+                );
             } else {
-                try document.appendSlice(gpa, role_samples[random.uintLessThan(usize, role_samples.len)]);
-                try document.appendSlice(gpa, body_samples[random.uintLessThan(usize, body_samples.len)]);
+                try document.appendSlice(
+                    gpa,
+                    role_samples[random.uintLessThan(usize, role_samples.len)],
+                );
+                try document.appendSlice(
+                    gpa,
+                    body_samples[random.uintLessThan(usize, body_samples.len)],
+                );
             }
             try document.append(gpa, '\n');
         }

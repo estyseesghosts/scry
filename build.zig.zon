@@ -6,6 +6,7 @@
     .dependencies = .{},
     .paths = .{
         "build.zig",
+        "deps",
         "src",
         "tests",
         "tools",
