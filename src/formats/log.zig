@@ -145,7 +145,20 @@ const label_max: usize = 80;
 /// `arena`, and `src` must outlive it because labels and spans borrow its
 /// bytes.
 pub fn buildRoot(arena: Allocator, src: *const Source) BuildError!Unit {
-    const analysis = try analyze(arena, src);
+    const index = try Source.LineIndex.init(arena, src.bytes());
+    return buildRootWithIndex(arena, src, index);
+}
+
+/// `buildRoot` over an already-built line index.
+///
+/// The index must have been built over `src.bytes()`; sharing it lets the
+/// command layer reuse one index, cached or scanned, for the whole run.
+pub fn buildRootWithIndex(
+    arena: Allocator,
+    src: *const Source,
+    index: Source.LineIndex,
+) BuildError!Unit {
+    const analysis = try analyzeWithIndex(arena, src, index);
     const children = try arena.alloc(Unit, analysis.groups.len);
     for (analysis.groups, children) |group, *child| {
         child.* = .{
@@ -223,8 +236,17 @@ fn lineAddressEnd(line_count: u32) u64 {
 
 /// Scans every line once, grouping templates and counting levels.
 fn analyze(arena: Allocator, src: *const Source) Allocator.Error!Analysis {
+    const index = try Source.LineIndex.init(arena, src.bytes());
+    return analyzeWithIndex(arena, src, index);
+}
+
+/// `analyze` over an already-built line index.
+fn analyzeWithIndex(
+    arena: Allocator,
+    src: *const Source,
+    index: Source.LineIndex,
+) Allocator.Error!Analysis {
     const text = src.bytes();
-    const index = try Source.LineIndex.init(arena, text);
 
     var groups: std.ArrayList(Group) = .empty;
     var by_template: std.StringHashMapUnmanaged(u64) = .empty;

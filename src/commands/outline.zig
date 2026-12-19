@@ -12,7 +12,6 @@ const address = @import("../Address.zig");
 const budget = @import("../budget.zig");
 const cli = @import("../cli.zig");
 const output = @import("../output.zig");
-const Source = @import("../Source.zig");
 const Tree = @import("../Tree.zig");
 const unit = @import("../Unit.zig");
 const common = @import("common.zig");
@@ -48,7 +47,7 @@ pub fn run(arena: Allocator, io: std.Io, command: cli.Outline) common.RunError!u
     };
     defer opened.source.deinit(arena, io);
 
-    const index = try Source.LineIndex.init(arena, opened.source.bytes());
+    const index = opened.index;
     var tree = Tree.init(arena, opened.root);
     defer tree.deinit();
 

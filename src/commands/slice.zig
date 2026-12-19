@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 
 const address = @import("../Address.zig");
 const cli = @import("../cli.zig");
+const binary = @import("../formats/binary.zig");
 const output = @import("../output.zig");
 const Source = @import("../Source.zig");
 const Tree = @import("../Tree.zig");
@@ -28,7 +29,7 @@ pub fn run(arena: Allocator, io: std.Io, command: cli.Slice) common.RunError!u8 
     };
     defer opened.source.deinit(arena, io);
 
-    const index = try Source.LineIndex.init(arena, opened.source.bytes());
+    const index = opened.index;
     var tree = Tree.init(arena, opened.root);
     defer tree.deinit();
 
@@ -58,6 +59,10 @@ pub fn run(arena: Allocator, io: std.Io, command: cli.Slice) common.RunError!u8 
 
     const content = opened.source.bytes();
     const span = clampSpan(resolved.span, content.len);
+    // Binary payloads are not text: a byte span prints as a hexdump. The
+    // escaping path would turn every non-printable byte into four characters
+    // and hide the column structure a hexdump keeps.
+    const binary_view = opened.actual_format == .binary and isByteAddress(resolved.unit.addr);
 
     // Raw output is the exact span: no escaping, no truncation, no footer.
     // It exists to get the real bytes out, so a budget cut would silently
@@ -92,7 +97,12 @@ pub fn run(arena: Allocator, io: std.Io, command: cli.Slice) common.RunError!u8 
             .units = &units,
             .shown_bytes = printed.len,
             .total_units = 1,
-            .content = if (command.raw) printed else try escaped(arena, printed),
+            .content = if (command.raw)
+                printed
+            else if (binary_view)
+                try hexdumpText(arena, &opened.source, span.start, cut)
+            else
+                try escaped(arena, printed),
             .next = next,
             .truncated = truncated,
         };
@@ -107,14 +117,52 @@ pub fn run(arena: Allocator, io: std.Io, command: cli.Slice) common.RunError!u8 
     var buffer: [8192]u8 = undefined;
     var writer = std.Io.File.stdout().writer(io, &buffer);
     const stdout = &writer.interface;
-    try Source.writeEscaped(stdout, printed);
+    try writePayload(stdout, &opened.source, binary_view, span, cut);
     if (remainder) |next_addr| {
-        if (printed.len > 0) try stdout.writeByte('\n');
+        // A hexdump already ends each line with a newline.
+        if (printed.len > 0 and !binary_view) try stdout.writeByte('\n');
         const command_text = try common.nextCommand(arena, command.file, next_addr);
         try writeMarker(stdout, span, cut, plan.mid_atom, command_text);
     }
     try stdout.flush();
     return 0;
+}
+
+/// Returns whether `addr` is a byte range.
+fn isByteAddress(addr: Address) bool {
+    return switch (addr) {
+        .byte => true,
+        else => false,
+    };
+}
+
+/// Writes the payload `[span.start, cut)` in its display form: a hexdump for
+/// a binary byte span, escaped text otherwise.
+fn writePayload(
+    writer: *std.Io.Writer,
+    source: *const Source,
+    binary_view: bool,
+    span: unit.Span,
+    cut: u64,
+) std.Io.Writer.Error!void {
+    if (binary_view) {
+        try binary.hexdump(writer, source, .{ .start = span.start, .end = cut });
+    } else {
+        try Source.writeEscaped(writer, source.bytes()[span.start..cut]);
+    }
+}
+
+/// Returns the hexdump of `[start, end)` as arena-owned text, for the JSON
+/// envelope's content field.
+fn hexdumpText(
+    arena: Allocator,
+    source: *const Source,
+    start: u64,
+    end: u64,
+) common.RunError![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try binary.hexdump(&text.writer, source, .{ .start = start, .end = end });
+    return text.toOwnedSlice();
 }
 
 /// Writes `bytes` unchanged and returns success.
@@ -301,6 +349,32 @@ test "raw keeps the whole span" {
     const plan = plannedCut(index, content, span, 8 * 1024, true);
     try std.testing.expectEqual(span.end, plan.end);
     try std.testing.expect(!plan.mid_atom);
+}
+
+test "a binary byte span prints as a hexdump" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var src: Source = .{
+        .path_name = "image.png",
+        .bom_len = 0,
+        .storage = .{ .owned = try arena.dupe(u8, "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") },
+    };
+    const span: unit.Span = .{ .start = 0, .end = 16, .line_start = 1, .line_end = 2 };
+
+    var buffer: [512]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try writePayload(&writer, &src, true, span, span.end);
+    try std.testing.expectEqualStrings(
+        "00000000  89 50 4e 47 0d 0a 1a 0a  00 00 00 0d 49 48 44 52  |.PNG........IHDR|\n",
+        writer.buffered(),
+    );
+
+    // The same bytes as text stay escaped, not dumped.
+    writer = .fixed(&buffer);
+    try writePayload(&writer, &src, false, span, 5);
+    try std.testing.expectEqualStrings("\\x89PNG\\x0d", writer.buffered());
 }
 
 /// Returns the end of the first atom, one whole line, capped at `span.end`.

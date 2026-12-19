@@ -123,17 +123,33 @@ pub fn buildRoot(
     src: *const Source,
     format_override: ?Format,
 ) BuildError!Unit {
+    const index = try Source.LineIndex.init(arena, src.bytes());
+    return buildRootWithIndex(arena, src, format_override, index);
+}
+
+/// `buildRoot` over an already-built line index.
+///
+/// The index must have been built over `src.bytes()`. The command layer
+/// builds it once, from the sidecar when possible, and shares it with the
+/// adapter, so a cache hit skips the scan everywhere rather than only at the
+/// command level.
+pub fn buildRootWithIndex(
+    arena: Allocator,
+    src: *const Source,
+    format_override: ?Format,
+    index: Source.LineIndex,
+) BuildError!Unit {
     const format = format_override orelse detect(src.path(), src.bytes());
     return switch (format) {
-        .text => text.buildRoot(arena, src),
-        .markdown => markdown.buildRoot(arena, src),
-        .json => json_tree.buildRoot(arena, src),
-        .jsonl => jsonl.buildRoot(arena, src),
-        .csv => csv.buildRoot(arena, src),
-        .log => log.buildRoot(arena, src),
-        .transcript => transcript.buildRoot(arena, src),
-        .code => code.buildRoot(arena, src),
-        .binary => binary.buildRoot(arena, src),
+        .text => text.buildRootWithIndex(arena, src, index),
+        .markdown => markdown.buildRootWithIndex(arena, src, index),
+        .json => json_tree.buildRootWithIndex(arena, src, index),
+        .jsonl => jsonl.buildRootWithIndex(arena, src, index),
+        .csv => csv.buildRootWithIndex(arena, src, index),
+        .log => log.buildRootWithIndex(arena, src, index),
+        .transcript => transcript.buildRootWithIndex(arena, src, index),
+        .code => code.buildRootWithIndex(arena, src, index),
+        .binary => binary.buildRootWithIndex(arena, src, index),
     };
 }
 

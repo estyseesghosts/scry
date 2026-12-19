@@ -38,20 +38,33 @@ const lazy_block_threshold: u32 = 4096;
 /// Every unit is allocated in `arena` and valid until it is freed. `src` must
 /// outlive them, because labels and spans borrow its bytes.
 pub fn buildRoot(arena: Allocator, src: *const Source) Allocator.Error!Unit {
-    return buildRootWithLimits(arena, src, lines_per_block, lazy_block_threshold);
+    const index = try Source.LineIndex.init(arena, src.bytes());
+    return buildRootWithIndex(arena, src, index);
 }
 
-/// `buildRoot` with the block size and lazy threshold as parameters, so tests
-/// can force small blocks and the lazy path on short inputs.
+/// `buildRoot` over an already-built line index.
+///
+/// The index must have been built over `src.bytes()`; sharing it lets the
+/// command layer reuse one index, cached or scanned, for the whole run.
+pub fn buildRootWithIndex(
+    arena: Allocator,
+    src: *const Source,
+    index: Source.LineIndex,
+) Allocator.Error!Unit {
+    return buildRootWithLimits(arena, src, index, lines_per_block, lazy_block_threshold);
+}
+
+/// `buildRoot` with the index, block size and lazy threshold as parameters,
+/// so tests can force small blocks and the lazy path on short inputs.
 fn buildRootWithLimits(
     arena: Allocator,
     src: *const Source,
+    index: Source.LineIndex,
     block_lines: u32,
     lazy_threshold: u32,
 ) Allocator.Error!Unit {
     assert(block_lines > 0);
     const content = src.bytes();
-    const index = try Source.LineIndex.init(arena, content);
     const line_count = index.count();
     if (line_count == 0) return emptyRoot(src);
 
@@ -211,7 +224,8 @@ test "CRLF endings are excluded from block spans" {
     const arena = arena_state.allocator();
 
     var src = try testSource(arena, "crlf.txt", "a\r\nb\r\n");
-    const root = try buildRootWithLimits(arena, &src, 1, lazy_block_threshold);
+    const index = try Source.LineIndex.init(arena, src.bytes());
+    const root = try buildRootWithLimits(arena, &src, index, 1, lazy_block_threshold);
 
     try std.testing.expectEqual(@as(u32, 3), root.span.line_end);
     try std.testing.expectEqual(@as(usize, 2), root.children.eager.len);
@@ -231,7 +245,8 @@ test "a multi-block file with a forced small block size" {
 
     const content = "aa\nbb\ncc\ndd\nee";
     var src = try testSource(arena, "five.txt", content);
-    const root = try buildRootWithLimits(arena, &src, 2, lazy_block_threshold);
+    const index = try Source.LineIndex.init(arena, src.bytes());
+    const root = try buildRootWithLimits(arena, &src, index, 2, lazy_block_threshold);
 
     try std.testing.expectEqual(@as(u32, 6), root.span.line_end);
     try std.testing.expectEqual(@as(?u64, 3), root.meta.element_count);
@@ -264,7 +279,8 @@ test "large block counts resolve lazily through the arena" {
     const arena = arena_state.allocator();
 
     var src = try testSource(arena, "five.txt", "aa\nbb\ncc\ndd\nee");
-    const root = try buildRootWithLimits(arena, &src, 1, 2);
+    const index = try Source.LineIndex.init(arena, src.bytes());
+    const root = try buildRootWithLimits(arena, &src, index, 1, 2);
 
     try std.testing.expectEqual(.lazy, std.meta.activeTag(root.children));
 

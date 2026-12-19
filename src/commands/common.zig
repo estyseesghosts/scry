@@ -9,12 +9,14 @@
 //! away.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
 const address = @import("../Address.zig");
 const cli = @import("../cli.zig");
 const diagnostics = @import("../diagnostics.zig");
 const format = @import("../format.zig");
+const sidecar = @import("../index/sidecar.zig");
 const Source = @import("../Source.zig");
 const Tree = @import("../Tree.zig");
 const unit = @import("../Unit.zig");
@@ -58,6 +60,12 @@ pub const Opened = struct {
     root: Unit,
     /// The format used: detected, or forced by `--format`.
     actual_format: format.Format,
+    /// The line index over `source.bytes()`, shared with the adapter that
+    /// built the root. Arena-owned, so it needs no separate deinit.
+    index: Source.LineIndex,
+    /// Whether `index` came from the sidecar instead of a scan. Commands do
+    /// not branch on it; it keeps the cache observable to tests.
+    index_from_cache: bool,
 };
 
 /// Failures from opening a source and building its root unit.
@@ -78,8 +86,104 @@ pub fn open(
     errdefer source.deinit(arena, io);
     const override = if (global.format) |tag| formatFromTag(tag) else null;
     const actual = override orelse format.detect(source.path(), source.bytes());
-    const root = try format.buildRoot(arena, &source, actual);
-    return .{ .source = source, .root = root, .actual_format = actual };
+    const index = try lineIndex(arena, io, &source, global);
+    const root = try format.buildRootWithIndex(arena, &source, actual, index.index);
+    return .{
+        .source = source,
+        .root = root,
+        .actual_format = actual,
+        .index = index.index,
+        .index_from_cache = index.cached,
+    };
+}
+
+/// A line index and where it came from.
+const IndexResult = struct {
+    index: Source.LineIndex,
+    cached: bool,
+};
+
+/// Returns the line index for `source`, reusing the on-disk sidecar when it
+/// can.
+///
+/// The payload is the `Source.LineIndex` encoding only, for now: container
+/// child tables, unit spans and the string table join it later behind the
+/// same payload version. Best effort by contract: a missing or unwritable
+/// cache directory, a stale key, a version mismatch and a corrupt payload all
+/// fall back to scanning, silently, and a failed store is ignored too. The
+/// returned index borrows `source.bytes()` and its entries live in `arena`.
+fn lineIndex(
+    arena: Allocator,
+    io: std.Io,
+    source: *const Source,
+    global: cli.Global,
+) Allocator.Error!IndexResult {
+    if (global.no_cache) return scannedIndex(arena, source);
+    const file = source.fileHandle() orelse return scannedIndex(arena, source);
+    const stat = file.stat(io) catch return scannedIndex(arena, source);
+    const device = deviceId(file) orelse return scannedIndex(arena, source);
+
+    const cache_options: sidecar.Options = .{
+        .cache_dir = global.cache_dir,
+        .environ = global.environ,
+    };
+    // Below the minimum the sidecar would never store an entry, so there is
+    // nothing to look up either.
+    if (stat.size < cache_options.min_size) return scannedIndex(arena, source);
+
+    const cache = sidecar.Sidecar.init(arena, io, cache_options);
+    const key = sidecar.makeKey(
+        arena,
+        io,
+        source.path(),
+        sidecar.StatInfo.fromFileStat(stat, device),
+        sidecar.format_version,
+    ) catch return scannedIndex(arena, source);
+
+    if (cache.lookup(key)) |entry| {
+        defer entry.deinit(arena);
+        if (Source.LineIndex.decode(arena, source.bytes(), entry.payload)) |index| {
+            return .{ .index = index, .cached = true };
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // A corrupt payload is a miss; the scan below replaces it.
+            error.CorruptPayload => {},
+        }
+    }
+
+    const result = try scannedIndex(arena, source);
+    var payload: std.Io.Writer.Allocating = .init(arena);
+    result.index.encode(arena, &payload.writer) catch return result;
+    cache.store(key, payload.written());
+    return result;
+}
+
+/// Scans the source and returns the index with `cached` false.
+fn scannedIndex(arena: Allocator, source: *const Source) Allocator.Error!IndexResult {
+    return .{
+        .index = try Source.LineIndex.init(arena, source.bytes()),
+        .cached = false,
+    };
+}
+
+/// Returns the device number of `file`, or null when the platform has no
+/// portable way to ask.
+///
+/// `std.Io.File.Stat` carries no device, so on Linux this calls statx
+/// directly. The key only needs a value that is stable for one file, and the
+/// major/minor pair packed into a `u64` is.
+fn deviceId(file: std.Io.File) ?u64 {
+    if (builtin.os.tag != .linux) return null;
+    var statx_buffer: std.os.linux.Statx = undefined;
+    const rc = std.os.linux.statx(
+        file.handle,
+        "",
+        std.os.linux.AT.EMPTY_PATH,
+        std.os.linux.STATX.BASIC_STATS,
+        &statx_buffer,
+    );
+    if (std.os.linux.errno(rc) != .SUCCESS) return null;
+    return (@as(u64, statx_buffer.dev_major) << 32) | statx_buffer.dev_minor;
 }
 
 /// Renders the diagnostic for an `open` failure and returns exit code 2.
@@ -465,6 +569,103 @@ test "a failed JSONL resolve still lists the deepest unit's children" {
     const hint = (try siblingsHint(arena, &source, .jsonl, deepest)).?;
     try std.testing.expect(std.mem.startsWith(u8, hint, "children here: "));
     try std.testing.expect(std.mem.indexOf(u8, hint, "$[2].c (array)") != null);
+}
+
+test "a second open reuses the sidecar and a corrupt payload falls back" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // deviceId needs statx
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // At the sidecar's minimum size, with a newline every 5 bytes.
+    const content = try gpa.alloc(u8, 4 * 1024 * 1024);
+    defer gpa.free(content);
+    for (content, 0..) |*byte, i| byte.* = if (i % 5 == 4) 0x0a else 'x';
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = content });
+    const expected_lines: u32 = @intCast(std.mem.count(u8, content, &[_]u8{0x0a}) + 1);
+
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    const file_path = try std.fs.path.join(gpa, &.{ base, "big.txt" });
+    defer gpa.free(file_path);
+    const cache_dir = try std.fs.path.join(gpa, &.{ base, "cache" });
+    defer gpa.free(cache_dir);
+    const global: cli.Global = .{ .cache_dir = cache_dir };
+
+    // First open: a miss, so the index is scanned and the payload stored.
+    {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var opened = try open(arena, io, file_path, global);
+        defer opened.source.deinit(arena, io);
+        try std.testing.expectEqual(expected_lines, opened.index.count());
+        try std.testing.expect(!opened.index_from_cache);
+    }
+
+    var entry_name: [64]u8 = undefined;
+    var entry_name_len: usize = 0;
+    {
+        var cache = try tmp.dir.openDir(io, "cache", .{ .iterate = true });
+        defer cache.close(io);
+        var iterator = cache.iterate();
+        var count: usize = 0;
+        while (try iterator.next(io)) |entry| {
+            if (!std.mem.endsWith(u8, entry.name, ".scry")) continue;
+            count += 1;
+            entry_name_len = entry.name.len;
+            @memcpy(entry_name[0..entry_name_len], entry.name);
+        }
+        try std.testing.expectEqual(@as(usize, 1), count);
+    }
+    const name = entry_name[0..entry_name_len];
+
+    // Second open: the entry is there, so the index comes from the cache.
+    {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var opened = try open(arena, io, file_path, global);
+        defer opened.source.deinit(arena, io);
+        try std.testing.expectEqual(expected_lines, opened.index.count());
+        try std.testing.expect(opened.index_from_cache);
+    }
+
+    // Corrupt the payload body: the next open falls back to scanning
+    // instead of failing, and repairs the entry on its way out.
+    {
+        var cache = try tmp.dir.openDir(io, "cache", .{});
+        defer cache.close(io);
+        const data = try cache.readFileAlloc(io, name, gpa, .unlimited);
+        defer gpa.free(data);
+        data[data.len - 1] ^= 0xff;
+        try cache.writeFile(io, .{ .sub_path = name, .data = data });
+    }
+    {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var opened = try open(arena, io, file_path, global);
+        defer opened.source.deinit(arena, io);
+        try std.testing.expectEqual(expected_lines, opened.index.count());
+        try std.testing.expect(!opened.index_from_cache);
+    }
+
+    // --no-cache never consults the sidecar.
+    {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var opened = try open(arena, io, file_path, .{
+            .cache_dir = cache_dir,
+            .no_cache = true,
+        });
+        defer opened.source.deinit(arena, io);
+        try std.testing.expectEqual(expected_lines, opened.index.count());
+        try std.testing.expect(!opened.index_from_cache);
+    }
 }
 
 test "a failed markdown heading resolve lists the top-level headings" {

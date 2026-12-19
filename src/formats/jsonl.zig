@@ -155,8 +155,20 @@ pub const Schema = struct {
 /// Everything returned lives in `arena`; `src` must outlive it because spans
 /// and labels borrow its bytes.
 pub fn buildRoot(arena: Allocator, src: *const Source) BuildError!Unit {
+    const index = try Source.LineIndex.init(arena, src.bytes());
+    return buildRootWithIndex(arena, src, index);
+}
+
+/// `buildRoot` over an already-built line index.
+///
+/// The index must have been built over `src.bytes()`; sharing it lets the
+/// command layer reuse one index, cached or scanned, for the whole run.
+pub fn buildRootWithIndex(
+    arena: Allocator,
+    src: *const Source,
+    index: Source.LineIndex,
+) BuildError!Unit {
     const text = src.bytes();
-    const index = try Source.LineIndex.init(arena, text);
     var line: u64 = 1;
     var records: u64 = 0;
     while (nextNonBlankLine(index, text, &line)) |_| records += 1;

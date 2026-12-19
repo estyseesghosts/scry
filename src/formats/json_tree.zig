@@ -55,9 +55,21 @@ pub const BuildError = Allocator.Error || json_spans.ScanError;
 /// visited; `src` must outlive them because spans and labels borrow its bytes.
 /// An empty or whitespace-only document is `error.UnexpectedEnd`.
 pub fn buildRoot(arena: Allocator, src: *const Source) BuildError!Unit {
+    const index = try Source.LineIndex.init(arena, src.bytes());
+    return buildRootWithIndex(arena, src, index);
+}
+
+/// `buildRoot` over an already-built line index.
+///
+/// The index must have been built over `src.bytes()`; sharing it lets the
+/// command layer reuse one index, cached or scanned, for the whole run.
+pub fn buildRootWithIndex(
+    arena: Allocator,
+    src: *const Source,
+    index: Source.LineIndex,
+) BuildError!Unit {
     const text = src.bytes();
     const scan = try scanDocument(text, src.bom_len);
-    const index = try Source.LineIndex.init(arena, text);
     const root_span = spanOf(index, scan.first.start, scan.end);
     const kind: unit.UnitKind = switch (scan.first_kind) {
         .object_start => .object,

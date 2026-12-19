@@ -23,10 +23,11 @@ pub fn main(init: std.process.Init) !void {
     // argv[0] is the program name; the parser takes only what follows it.
     const rest: []const []const u8 = if (args.len == 0) &.{} else args[1..];
 
-    const command = cli.parse(arena, rest) catch |err| {
+    var command = cli.parse(arena, rest) catch |err| {
         const diagnostic = try cli.diagnose(arena, rest, err);
         std.process.exit(try common.renderDiagnostic(io, diagnostic));
     };
+    attachEnviron(&command, init.environ_map);
 
     const code: u8 = switch (command) {
         .outline => |outline_command| try outline.run(arena, io, outline_command),
@@ -43,6 +44,20 @@ pub fn main(init: std.process.Init) !void {
         },
     };
     if (code != 0) std.process.exit(code);
+}
+
+/// Copies the process environment into every verb's global flags.
+///
+/// The sidecar resolves `$XDG_CACHE_HOME` from it, and the flags are the only
+/// channel `common.open` sees, so this runs once before dispatch.
+fn attachEnviron(command: *cli.Command, environ: *const std.process.Environ.Map) void {
+    switch (command.*) {
+        .outline => |*outline_command| outline_command.global.environ = environ,
+        .slice => |*slice_command| slice_command.global.environ = environ,
+        .find => |*find_command| find_command.global.environ = environ,
+        .query => |*query_command| query_command.global.environ = environ,
+        .help, .version => {},
+    }
 }
 
 /// Writes `text` to stdout and flushes it.

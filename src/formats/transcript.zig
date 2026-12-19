@@ -102,8 +102,20 @@ fn rolePrefix(line: []const u8) ?[]const u8 {
 /// one, then one `.turn` unit per turn. Everything lives in `arena`, and
 /// `src` must outlive it because labels and spans borrow its bytes.
 pub fn buildRoot(arena: Allocator, src: *const Source) BuildError!Unit {
+    const index = try Source.LineIndex.init(arena, src.bytes());
+    return buildRootWithIndex(arena, src, index);
+}
+
+/// `buildRoot` over an already-built line index.
+///
+/// The index must have been built over `src.bytes()`; sharing it lets the
+/// command layer reuse one index, cached or scanned, for the whole run.
+pub fn buildRootWithIndex(
+    arena: Allocator,
+    src: *const Source,
+    index: Source.LineIndex,
+) BuildError!Unit {
     const text = src.bytes();
-    const index = try Source.LineIndex.init(arena, text);
     const line_count = index.count();
 
     var items: std.ArrayList(Unit) = .empty;

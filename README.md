@@ -18,3 +18,25 @@ Agents move from map to region to detail and back without losing their place.
 `zig build fmt` only runs `zig fmt` in place, without the whitespace pass.
 
 The linter also runs by hand against single files: `zig build`, then the `xtask` binary the build produces with `check FILE...` or `fix FILE...`.
+
+## Installing
+
+`zig build` produces a Debug binary at `zig-out/bin/scry`. For a release
+build, optimize and install in one step:
+
+```shell
+$ zig build -Doptimize=ReleaseSafe --prefix ~/.local
+```
+
+That puts `scry` in `~/.local/bin`, so add that directory to `PATH`. As of
+Zig 0.17.1 on this machine the ReleaseSafe binary is 12.7 MiB (13,330,944
+bytes); the grammars dominate it.
+
+Run `zig-out/bin/scry --help` for the full surface, and `zig build test` for
+the static gate plus every test.
+
+## Documentation
+
+`docs/` has the details: `addresses.md` for the grammar, `output.md` for the
+envelope, `formats.md` for each format, `agent.md` for agent usage, and
+`benchmarks.md` for the measured numbers.

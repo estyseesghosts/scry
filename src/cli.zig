@@ -36,6 +36,10 @@ pub const Global = struct {
     no_cache: bool = false,
     cache_dir: ?[]const u8 = null,
     color: Color = .auto,
+    /// The process environment, filled in by the composition root after
+    /// parsing; not a flag. The index sidecar reads `$XDG_CACHE_HOME` from it
+    /// when `cache_dir` is null.
+    environ: ?*const std.process.Environ.Map = null,
 };
 
 /// `--color` values: let the terminal decide, never color, always color.

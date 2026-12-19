@@ -103,8 +103,20 @@ pub const Delimiter = enum {
 /// Everything returned lives in `arena`; `src` must outlive it because
 /// spans and labels borrow its bytes.
 pub fn buildRoot(arena: Allocator, src: *const Source) BuildError!Unit {
+    const index = try Source.LineIndex.init(arena, src.bytes());
+    return buildRootWithIndex(arena, src, index);
+}
+
+/// `buildRoot` over an already-built line index.
+///
+/// The index must have been built over `src.bytes()`; sharing it lets the
+/// command layer reuse one index, cached or scanned, for the whole run.
+pub fn buildRootWithIndex(
+    arena: Allocator,
+    src: *const Source,
+    index: Source.LineIndex,
+) BuildError!Unit {
     const text = src.bytes();
-    const index = try Source.LineIndex.init(arena, text);
     const layout = try inspect(arena, index, text);
 
     var rows: std.ArrayList(Unit) = .empty;

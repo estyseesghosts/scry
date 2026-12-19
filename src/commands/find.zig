@@ -57,7 +57,7 @@ pub fn run(arena: Allocator, io: std.Io, command: cli.Find) common.RunError!u8 {
     defer opened.source.deinit(arena, io);
 
     const content = opened.source.bytes();
-    const index = try Source.LineIndex.init(arena, content);
+    const index = opened.index;
     var tree = Tree.init(arena, opened.root);
     defer tree.deinit();
 

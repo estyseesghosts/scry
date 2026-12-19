@@ -82,6 +82,17 @@ pub fn path(self: Source) []const u8 {
     return self.path_name;
 }
 
+/// Returns the open file behind a mapped source, or null for stdin.
+///
+/// The handle stays owned by the source and is valid until `deinit`; callers
+/// borrow it for stating only.
+pub fn fileHandle(self: Source) ?std.Io.File {
+    return switch (self.storage) {
+        .mapped => |mapped| mapped.file,
+        .owned => null,
+    };
+}
+
 /// Maps byte offsets to 1-based line numbers and back.
 ///
 /// The index borrows the bytes it was built over, which must outlive it.
@@ -98,6 +109,49 @@ pub const LineIndex = struct {
 
     /// How many lines fit between two sparse entries.
     const lines_per_entry = 256;
+
+    /// Version of the payload encoding written by `encode` and read by
+    /// `decode`.
+    ///
+    /// This is the payload's own version, separate from the sidecar header's
+    /// `format_version`: the header versions the entry, this one versions the
+    /// bytes it carries. Bump it whenever the layout below changes
+    /// incompatibly, so an old payload decodes as a miss instead of as
+    /// garbage.
+    ///
+    /// On-disk payload, all integers little-endian:
+    ///
+    /// | offset | size | field |
+    /// | --- | --- | --- |
+    /// | 0 | 4 | magic, the ASCII bytes "LIDX" |
+    /// | 4 | 2 | payload format version, u16 |
+    /// | 6 | 1 | layout tag, u8: 0 dense, 1 sparse |
+    /// | 7 | 1 | byte-order-mark length, u8 |
+    /// | 8 | 4 | line count, u32 |
+    /// | 12 | 4 | entry count, u32 |
+    /// | 16 | 8 | source text length, u64 |
+    /// | 24 | 8*N | entries, u64 each |
+    /// | 24+8N | 4 | CRC-32 of every preceding byte |
+    ///
+    /// The payload holds only offsets: the text itself stays in the source,
+    /// and `decode` takes it back as an argument. Container child tables,
+    /// unit spans and a string table will join this payload behind the same
+    /// version, as extra sections before the checksum.
+    pub const payload_format_version: u16 = 1;
+
+    /// The four magic bytes at the start of a payload.
+    const payload_magic = "LIDX";
+
+    /// Fixed part of the payload, before the entries and the checksum.
+    const payload_header_len = 24;
+
+    /// Layout tags on the wire. The values are frozen by the version.
+    const layout_tag_dense: u8 = 0;
+    const layout_tag_sparse: u8 = 1;
+
+    /// Failures from `decode`: allocation failure, or bytes that are not a
+    /// complete, checksummed payload for the given text.
+    pub const DecodeError = Allocator.Error || error{CorruptPayload};
 
     /// Layout choice for `initWithOptions`.
     pub const Options = struct {
@@ -199,6 +253,122 @@ pub const LineIndex = struct {
                 return @intCast(@min(line + 1, @as(u64, self.line_count)));
             },
         }
+    }
+
+    /// Writes the payload encoding of this index to `writer`.
+    ///
+    /// The encoding is documented on `payload_format_version`. It stores
+    /// offsets only, never the text, so a decoded index is bound back to the
+    /// same source bytes by `decode`. `gpa` is unused today: the fixed-width
+    /// fields are written straight through, and it stays in the signature for
+    /// the sections (child tables, unit spans, string table) that will follow.
+    pub fn encode(
+        self: LineIndex,
+        gpa: Allocator,
+        writer: *std.Io.Writer,
+    ) std.Io.Writer.Error!void {
+        _ = gpa; // Nothing is allocated: every field is fixed-width.
+        var header: [payload_header_len]u8 = undefined;
+        @memcpy(header[0..4], payload_magic);
+        mem.writeInt(u16, header[4..6], payload_format_version, .little);
+        header[6] = switch (self.layout) {
+            .dense => layout_tag_dense,
+            .sparse => layout_tag_sparse,
+        };
+        header[7] = @intCast(self.bom_len);
+        mem.writeInt(u32, header[8..12], self.line_count, .little);
+        mem.writeInt(u32, header[12..16], @intCast(self.entries.len), .little);
+        mem.writeInt(u64, header[16..24], self.text.len, .little);
+
+        var crc = std.hash.Crc32.init();
+        crc.update(&header);
+        try writer.writeAll(&header);
+        var entry_buffer: [8]u8 = undefined;
+        for (self.entries) |entry| {
+            mem.writeInt(u64, &entry_buffer, entry, .little);
+            crc.update(&entry_buffer);
+            try writer.writeAll(&entry_buffer);
+        }
+        var checksum: [4]u8 = undefined;
+        mem.writeInt(u32, &checksum, crc.final(), .little);
+        try writer.writeAll(&checksum);
+    }
+
+    /// Reads a payload written by `encode` for `text`.
+    ///
+    /// The index borrows `text`, which must be the same bytes the payload was
+    /// built over: the payload stores the text length and the BOM length and
+    /// both are checked. Caller owns the result and frees it with `deinit`.
+    ///
+    /// Every structural problem is `error.CorruptPayload`: a short buffer, a
+    /// bad magic, an unknown version or layout tag, a text or BOM mismatch, a
+    /// wrong entry count, trailing bytes, a checksum mismatch, or entries that
+    /// are out of order or past the end of `text`. The checksum and those
+    /// bounds keep access safe, but the payload is trusted to describe real
+    /// line starts: the cache key already binds it to one file version, and
+    /// re-deriving the starts would cost the scan the cache exists to avoid.
+    pub fn decode(
+        gpa: Allocator,
+        text: []const u8,
+        payload: []const u8,
+    ) DecodeError!LineIndex {
+        if (payload.len < payload_header_len + @sizeOf(u32)) return error.CorruptPayload;
+        if (!mem.eql(u8, payload[0..4], payload_magic)) return error.CorruptPayload;
+        if (mem.readInt(u16, payload[4..6], .little) != payload_format_version) {
+            return error.CorruptPayload;
+        }
+        const layout: Layout = switch (payload[6]) {
+            layout_tag_dense => .dense,
+            layout_tag_sparse => .sparse,
+            else => return error.CorruptPayload,
+        };
+        const bom_len: usize = payload[7];
+        if (bom_len != bomLen(text)) return error.CorruptPayload;
+        const line_count = mem.readInt(u32, payload[8..12], .little);
+        const entry_count = mem.readInt(u32, payload[12..16], .little);
+        if (mem.readInt(u64, payload[16..24], .little) != text.len) {
+            return error.CorruptPayload;
+        }
+
+        const expected_entries = switch (layout) {
+            .dense => @as(u64, line_count),
+            .sparse => (@as(u64, line_count) + lines_per_entry - 1) / lines_per_entry,
+        };
+        if (entry_count != expected_entries) return error.CorruptPayload;
+
+        const entries_len = std.math.mul(usize, entry_count, 8) catch
+            return error.CorruptPayload;
+        const expected_len = std.math.add(usize, payload_header_len + 4, entries_len) catch
+            return error.CorruptPayload;
+        if (payload.len != expected_len) return error.CorruptPayload;
+
+        const payload_end = payload.len - 4;
+        const stored_crc = mem.readInt(u32, payload[payload_end..][0..4], .little);
+        if (std.hash.Crc32.hash(payload[0..payload_end]) != stored_crc) {
+            return error.CorruptPayload;
+        }
+
+        const entries = try gpa.alloc(usize, entry_count);
+        errdefer gpa.free(entries);
+        var previous: u64 = 0;
+        for (entries, 0..) |*entry, i| {
+            const value = mem.readInt(u64, payload[payload_header_len + 8 * i ..][0..8], .little);
+            if (value > text.len) return error.CorruptPayload;
+            if (i == 0) {
+                if (value != bom_len) return error.CorruptPayload;
+            } else if (value <= previous) {
+                return error.CorruptPayload;
+            }
+            previous = value;
+            entry.* = @intCast(value);
+        }
+        return .{
+            .text = text,
+            .bom_len = bom_len,
+            .line_count = line_count,
+            .entries = entries,
+            .layout = layout,
+        };
     }
 
     fn fillEntries(self: *LineIndex) void {
@@ -543,4 +713,79 @@ test "isUtf8" {
     try std.testing.expect(!isUtf8("\xFF"));
     try std.testing.expect(!isUtf8("\xC0\xAF"));
     try std.testing.expect(!isUtf8("\xE2\x82"));
+}
+
+/// Encodes `index` into an owned buffer for a test.
+fn encodeForTest(gpa: Allocator, index: LineIndex) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    try index.encode(gpa, &out.writer);
+    return out.toOwnedSlice();
+}
+
+test "line index payload round-trips dense and sparse" {
+    const gpa = std.testing.allocator;
+    const text = "\xEF\xBB\xBFone\r\ntwo\nthree\nfour";
+    const thresholds = [_]usize{ std.math.maxInt(usize), 0 };
+    for (thresholds) |threshold| {
+        var original = try LineIndex.initWithOptions(gpa, text, .{
+            .sparse_threshold_bytes = threshold,
+        });
+        defer original.deinit(gpa);
+        const payload = try encodeForTest(gpa, original);
+        defer gpa.free(payload);
+
+        var decoded = try LineIndex.decode(gpa, text, payload);
+        defer decoded.deinit(gpa);
+        try std.testing.expectEqual(original.count(), decoded.count());
+
+        var line: u32 = 1;
+        while (line <= original.count()) : (line += 1) {
+            const expected = original.span(line);
+            const actual = decoded.span(line);
+            try std.testing.expectEqual(expected.start, actual.start);
+            try std.testing.expectEqual(expected.end, actual.end);
+        }
+        var offset: u64 = 0;
+        while (offset <= text.len) : (offset += 1) {
+            try std.testing.expectEqual(original.lineOf(offset), decoded.lineOf(offset));
+        }
+    }
+}
+
+test "line index payload rejects corruption, truncation and version drift" {
+    const gpa = std.testing.allocator;
+    const text = "alpha\nbeta\ngamma\n";
+    var index = try LineIndex.init(gpa, text);
+    defer index.deinit(gpa);
+    const payload = try encodeForTest(gpa, index);
+    defer gpa.free(payload);
+
+    try std.testing.expectError(
+        error.CorruptPayload,
+        LineIndex.decode(gpa, text, payload[0 .. payload.len - 1]),
+    );
+
+    const flipped = try gpa.dupe(u8, payload);
+    defer gpa.free(flipped);
+    flipped[LineIndex.payload_header_len] ^= 0xff;
+    try std.testing.expectError(error.CorruptPayload, LineIndex.decode(gpa, text, flipped));
+
+    const versioned = try gpa.dupe(u8, payload);
+    defer gpa.free(versioned);
+    std.mem.writeInt(u16, versioned[4..6], LineIndex.payload_format_version + 1, .little);
+    try std.testing.expectError(error.CorruptPayload, LineIndex.decode(gpa, text, versioned));
+
+    const magicked = try gpa.dupe(u8, payload);
+    defer gpa.free(magicked);
+    magicked[0] = 'X';
+    try std.testing.expectError(error.CorruptPayload, LineIndex.decode(gpa, text, magicked));
+
+    // A payload over different text is rejected: the length and BOM are
+    // checked before any entry is trusted.
+    try std.testing.expectError(error.CorruptPayload, LineIndex.decode(gpa, "short", payload));
+    try std.testing.expectError(
+        error.CorruptPayload,
+        LineIndex.decode(gpa, "\xEF\xBB\xBFalpha\nbeta\ngamma\n", payload),
+    );
 }

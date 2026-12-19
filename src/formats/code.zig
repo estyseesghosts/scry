@@ -69,6 +69,19 @@ const Entry = struct {
 /// Every unit is allocated in `arena` and valid until it is freed. `src` must
 /// outlive them, because labels and spans borrow its bytes.
 pub fn buildRoot(arena: Allocator, src: *const Source) BuildError!Unit {
+    const index = try Source.LineIndex.init(arena, src.bytes());
+    return buildRootWithIndex(arena, src, index);
+}
+
+/// `buildRoot` over an already-built line index.
+///
+/// The index must have been built over `src.bytes()`; sharing it lets the
+/// command layer reuse one index, cached or scanned, for the whole run.
+pub fn buildRootWithIndex(
+    arena: Allocator,
+    src: *const Source,
+    index: Source.LineIndex,
+) BuildError!Unit {
     const content = src.bytes();
     const language = grammars.languageForExtension(std.fs.path.extension(src.path())) orelse
         return error.UnsupportedLanguage;
@@ -77,7 +90,6 @@ pub fn buildRoot(arena: Allocator, src: *const Source) BuildError!Unit {
     defer tree.deinit();
     const root_node = tree.rootNode();
 
-    const index = try Source.LineIndex.init(arena, content);
     var entries: std.ArrayList(Entry) = .empty;
     try collectSymbols(arena, content, language, root_node, &entries);
     try nameSymbols(arena, index, entries.items);

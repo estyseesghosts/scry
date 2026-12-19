@@ -62,20 +62,33 @@ pub fn summarize(src: *const Source) Summary {
 /// Everything lives in `arena`; `src` must outlive it because spans borrow
 /// its bytes.
 pub fn buildRoot(arena: Allocator, src: *const Source) BuildError!Unit {
-    return buildRootWithLimits(arena, src, chunk_bytes, lazy_chunk_threshold);
+    const index = try Source.LineIndex.init(arena, src.bytes());
+    return buildRootWithIndex(arena, src, index);
 }
 
-/// `buildRoot` with the chunk size and lazy threshold as parameters, so tests
-/// can force small chunks and the lazy path on short inputs.
+/// `buildRoot` over an already-built line index.
+///
+/// The index must have been built over `src.bytes()`; sharing it lets the
+/// command layer reuse one index, cached or scanned, for the whole run.
+pub fn buildRootWithIndex(
+    arena: Allocator,
+    src: *const Source,
+    index: Source.LineIndex,
+) BuildError!Unit {
+    return buildRootWithLimits(arena, src, index, chunk_bytes, lazy_chunk_threshold);
+}
+
+/// `buildRoot` with the index, chunk size and lazy threshold as parameters,
+/// so tests can force small chunks and the lazy path on short inputs.
 fn buildRootWithLimits(
     arena: Allocator,
     src: *const Source,
+    index: Source.LineIndex,
     bytes_per_chunk: u64,
     lazy_threshold: u64,
 ) BuildError!Unit {
     std.debug.assert(bytes_per_chunk > 0);
     const text = src.bytes();
-    const index = try Source.LineIndex.init(arena, text);
     const length: u64 = text.len;
     const chunk_count = (length + bytes_per_chunk - 1) / bytes_per_chunk;
 
@@ -329,7 +342,8 @@ test "chunks are byte ranges, eager or lazy" {
     const arena = arena_state.allocator();
 
     var src = try testSource(arena, "ten.bin", "0123456789");
-    const eager = try buildRootWithLimits(arena, &src, 4, 100);
+    const line_index = try Source.LineIndex.init(arena, src.bytes());
+    const eager = try buildRootWithLimits(arena, &src, line_index, 4, 100);
     const chunks = try collectChildren(arena, eager);
     try expectEqual(@as(usize, 3), chunks.len);
     try expectEqual(@as(u64, 0), chunks[0].addr.byte.start);
@@ -337,7 +351,7 @@ test "chunks are byte ranges, eager or lazy" {
     try expectEqual(@as(u64, 8), chunks[2].addr.byte.start);
     try expectEqual(@as(u64, 10), chunks[2].addr.byte.end);
 
-    const lazy_root = try buildRootWithLimits(arena, &src, 4, 1);
+    const lazy_root = try buildRootWithLimits(arena, &src, line_index, 4, 1);
     try expectEqual(.lazy, std.meta.activeTag(lazy_root.children));
     var holder = lazy_root;
     var iterator = holder.children.iterate();
@@ -375,7 +389,8 @@ test "property: every chunk address parses" {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var src = try testSource(arena, "prop.bin", content[0..length]);
-        const root = try buildRootWithLimits(arena, &src, 7, 2);
+        const index = try Source.LineIndex.init(arena, src.bytes());
+        const root = try buildRootWithLimits(arena, &src, index, 7, 2);
 
         var holder = root;
         var seen: usize = 0;
