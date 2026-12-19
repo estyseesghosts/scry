@@ -96,8 +96,9 @@ pub const TemplateCount = struct {
 
 /// What `summarize` reports about a log.
 ///
-/// Every slice is arena-owned; `first_time` and `last_time` are null when no
-/// line had a timestamp.
+/// `levels` and `templates` are arena-owned. `first_time` and `last_time`
+/// borrow the source text and stay valid only while it does; they are null
+/// when no line had a timestamp.
 pub const Summary = struct {
     /// Levels seen, in the fixed order TRACE, DEBUG, INFO, WARN, ERROR,
     /// FATAL, CRITICAL; absent levels are omitted.
@@ -193,6 +194,7 @@ pub fn buildRootWithIndex(
 /// Summarizes a log without building units.
 ///
 /// Rescans the source; the result is the same facts `buildRoot` groups by.
+/// `first_time` and `last_time` in the result borrow `src`.
 pub fn summarize(arena: Allocator, src: *const Source) SummarizeError!Summary {
     const analysis = try analyze(arena, src);
     const templates = try arena.alloc(TemplateCount, analysis.groups.len);
@@ -250,6 +252,10 @@ fn analyzeWithIndex(
 
     var groups: std.ArrayList(Group) = .empty;
     var by_template: std.StringHashMapUnmanaged(u64) = .empty;
+    // One scratch buffer for every line's template, instead of a fresh
+    // list per line; only first-seen templates are copied out of it.
+    var mask_buffer: std.ArrayList(u8) = .empty;
+    defer mask_buffer.deinit(arena);
     var level_counts: [level_names.len]u64 = undefined;
     @memset(level_counts[0..], 0);
     var first_time: ?[]const u8 = null;
@@ -264,9 +270,10 @@ fn analyzeWithIndex(
         const timestamp = findTimestamp(content);
         const level = findLevel(content);
         if (timestamp) |stamp| {
-            const owned = try arena.dupe(u8, stamp);
-            if (first_time == null) first_time = owned;
-            last_time = owned;
+            // Borrowed from the source text, which outlives the summary;
+            // only the first and last are kept, so copying each one is waste.
+            if (first_time == null) first_time = stamp;
+            last_time = stamp;
         } else if (level == null) {
             unparsed += 1;
         }
@@ -276,19 +283,23 @@ fn analyzeWithIndex(
             }
         }
 
-        const template = try mask(arena, content);
+        try maskInto(arena, &mask_buffer, content);
+        const template = mask_buffer.items;
         if (by_template.get(template)) |group_index| {
             groups.items[group_index].count += 1;
         } else {
+            // A map key must own its bytes, so a first-seen template is
+            // copied once; a hit reuses the key already in the map.
+            const owned = try arena.dupe(u8, template);
             const group_index: u64 = @intCast(groups.items.len);
             try groups.append(arena, .{
-                .template = template,
-                .label = try boundedLabel(arena, template),
+                .template = owned,
+                .label = try boundedLabel(arena, owned),
                 .first_line = line,
                 .first_span = line_span,
                 .count = 1,
             });
-            try by_template.put(arena, template, group_index);
+            try by_template.put(arena, owned, group_index);
         }
     }
 
@@ -387,9 +398,11 @@ fn findLevel(line: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Masks one line into a template; the rules are listed in the file comment.
-fn mask(arena: Allocator, line: []const u8) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
+/// Masks one line into `out`, reusing its capacity; the rules are listed
+/// in the file comment. `out` is cleared first and holds the template on
+/// return.
+fn maskInto(arena: Allocator, out: *std.ArrayList(u8), line: []const u8) Allocator.Error!void {
+    out.clearRetainingCapacity();
     var i: usize = 0;
     while (i < line.len) {
         const byte = line[i];
@@ -438,7 +451,6 @@ fn mask(arena: Allocator, line: []const u8) Allocator.Error![]const u8 {
         try out.append(arena, byte);
         i += 1;
     }
-    return out.toOwnedSlice(arena);
 }
 
 /// Returns the end of a quoted string starting at `start`, or null when the
@@ -570,20 +582,115 @@ test "level words are case-insensitive and WARNING folds into WARN" {
     try expect(findLevel("information only") == null);
 }
 
+/// Masks `line` with a reusable buffer and copies the result into `arena`.
+fn maskOwned(arena: Allocator, line: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(arena);
+    try maskInto(arena, &out, line);
+    return arena.dupe(u8, out.items);
+}
+
 test "masking groups lines that differ only in values" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const first = try mask(arena, "request 123 took 5 ms from /srv/a.log");
-    const second = try mask(arena, "request 456 took 7 ms from /srv/b.log");
+    const first = try maskOwned(arena, "request 123 took 5 ms from /srv/a.log");
+    const second = try maskOwned(arena, "request 456 took 7 ms from /srv/b.log");
     try expectEqualStrings("request <n> took <n> ms from <path>", first);
     try expectEqualStrings(first, second);
 
     try expectEqualStrings(
         "id <uuid> hex <hex> quoted <str>",
-        try mask(arena, "id 550e8400-e29b-41d4-a716-446655440000 hex 0xdead quoted \"hi there\""),
+        try maskOwned(
+            arena,
+            "id 550e8400-e29b-41d4-a716-446655440000 hex 0xdead quoted \"hi there\"",
+        ),
     );
+}
+
+test "mask output is exact for a mixed fixture" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try expectEqualStrings(
+        "<n>-<n>-<n>T<n>:<n>:<n>Z INFO request <n> took <n> ms id <uuid> at <path>",
+        try maskOwned(
+            arena,
+            "2026-12-19T08:00:04Z INFO request 123 took 5 ms id " ++
+                "550e8400-e29b-41d4-a716-446655440000 at /srv/a.log",
+        ),
+    );
+    try expectEqualStrings(
+        "[<n>:<n>:<n>] WARN <hex>",
+        try maskOwned(arena, "[08:00:05] WARN 0xdead"),
+    );
+    try expectEqualStrings(
+        "<n> hex <hex> quoted <str>",
+        try maskOwned(arena, "1699999999 hex a1b2c3d4 quoted 'x y'"),
+    );
+}
+
+test "template counts group repeated lines" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const text =
+        "INFO a 1\n" ++
+        "INFO a 2\n" ++
+        "INFO a 3\n" ++
+        "WARN b\n";
+    var src = try testSource(arena, "counts.log", text);
+    const summary = try summarize(arena, &src);
+
+    try expectEqual(@as(usize, 2), summary.templates.len);
+    try expectEqualStrings("INFO a <n>", summary.templates[0].template);
+    try expectEqual(@as(u64, 3), summary.templates[0].count);
+    try expectEqualStrings("WARN b", summary.templates[1].template);
+    try expectEqual(@as(u64, 1), summary.templates[1].count);
+}
+
+test "first and last timestamps follow document order" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const text =
+        "[08:00:05] INFO one\n" ++
+        "2026-12-19T08:00:04Z DEBUG two\n" ++
+        "[09:30:00] WARN three\n";
+    var src = try testSource(arena, "times.log", text);
+    const summary = try summarize(arena, &src);
+    try expectEqualStrings("08:00:05", summary.first_time.?);
+    try expectEqualStrings("09:30:00", summary.last_time.?);
+
+    var untimed = try testSource(arena, "untimed.log", "INFO no clocks here\n");
+    const no_times = try summarize(arena, &untimed);
+    try expect(no_times.first_time == null);
+    try expect(no_times.last_time == null);
+}
+
+test "a single-line log works" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var src = try testSource(arena, "one.log", "2026-12-19T08:00:04Z INFO only line 42\n");
+    const summary = try summarize(arena, &src);
+    try expectEqual(@as(usize, 1), summary.templates.len);
+    try expectEqual(@as(u64, 1), summary.templates[0].count);
+    try expectEqual(@as(usize, 1), summary.levels.len);
+    try expectEqualStrings("INFO", summary.levels[0].level);
+    try expectEqualStrings("2026-12-19T08:00:04Z", summary.first_time.?);
+    try expectEqualStrings("2026-12-19T08:00:04Z", summary.last_time.?);
+
+    const root = try buildRoot(arena, &src);
+    try expectEqual(@as(u64, 2), root.addr.line.end);
+    const groups = try collectChildren(arena, root);
+    try expectEqual(@as(usize, 1), groups.len);
+    try expectEqual(@as(?u64, 1), groups[0].meta.element_count);
 }
 
 test "summary reports levels, templates and the time range" {

@@ -22,6 +22,14 @@ const json_spans = @import("formats/json_spans.zig");
 /// Production default for the per-map distinct-value cap.
 const default_distinct_cap: usize = 100_000;
 
+/// Slots in `State.wanted`, one per consumer that can request a path.
+const path_slots = 5;
+const slot_where = 0;
+const slot_by = 1;
+const slot_unique = 2;
+const slot_range = 3;
+const slot_nulls = 4;
+
 /// One filter condition: `path op value`, as in `--where message.role=user`.
 pub const Where = struct {
     /// Dotted field path with optional array indices, as in `a.b[0].c`.
@@ -164,7 +172,12 @@ pub fn run(
     options: Options,
     diagnostics: ?*Diagnostics,
 ) RunError!Result {
-    var state: State = .{ .arena = arena, .options = options };
+    var state: State = .{
+        .arena = arena,
+        .options = options,
+        .where = if (options.where) |where| prepareWhere(where) else null,
+        .wanted = wantedPaths(options),
+    };
     var first_record: []const u8 = "";
     var lines = mem.splitScalar(u8, records, '\n');
     while (lines.next()) |raw_line| {
@@ -200,6 +213,8 @@ const Seen = struct {
 const State = struct {
     arena: Allocator,
     options: Options,
+    where: ?PreparedWhere = null,
+    wanted: [path_slots]?[]const u8 = undefined,
     records: u64 = 0,
     bad_records: u64 = 0,
     matched: u64 = 0,
@@ -212,54 +227,51 @@ const State = struct {
     seen: Seen = .{},
 
     /// Filters one validated record, then feeds every requested aggregation.
+    ///
+    /// All wanted paths are resolved in one walk per container before the
+    /// filter is applied, so even a record that fails `where` pays one walk
+    /// rather than one walk per aggregation.
     fn process(self: *State, line: []const u8) RunError!void {
-        const root: json_spans.Span = .{ .start = 0, .end = line.len };
-        if (self.options.where) |where| {
-            const span = (try extract(line, root, where.path)) orelse return;
+        var resolver: Resolver = .{ .text = line, .paths = self.wanted };
+        try resolver.resolve();
+        if (self.where) |where| {
+            const span = resolver.spans[slot_where] orelse return;
             if (!matchesWhere(line, span, where)) return;
         }
         self.matched += 1;
 
-        if (self.options.by) |path| {
-            if (try extract(line, root, path)) |span| {
-                self.seen.by = true;
-                try addValue(
-                    self.arena,
-                    &self.groups,
-                    line,
-                    span,
-                    self.options.distinct_cap,
-                    &self.groups_overflowed,
-                );
-            }
+        if (resolver.spans[slot_by]) |span| {
+            self.seen.by = true;
+            try addValue(
+                self.arena,
+                &self.groups,
+                line,
+                span,
+                self.options.distinct_cap,
+                &self.groups_overflowed,
+            );
         }
-        if (self.options.unique) |path| {
-            if (try extract(line, root, path)) |span| {
-                self.seen.unique = true;
-                try addValue(
-                    self.arena,
-                    &self.unique,
-                    line,
-                    span,
-                    self.options.distinct_cap,
-                    &self.unique_overflowed,
-                );
-            }
+        if (resolver.spans[slot_unique]) |span| {
+            self.seen.unique = true;
+            try addValue(
+                self.arena,
+                &self.unique,
+                line,
+                span,
+                self.options.distinct_cap,
+                &self.unique_overflowed,
+            );
         }
-        if (self.options.range) |path| {
-            if (try extract(line, root, path)) |span| {
-                self.seen.range = true;
-                self.addRange(line, span);
-            }
+        if (resolver.spans[slot_range]) |span| {
+            self.seen.range = true;
+            self.addRange(line, span);
         }
-        if (self.options.nulls) |path| {
-            if (try extract(line, root, path)) |span| {
-                self.seen.nulls = true;
-                if (isNull(line, span)) {
-                    self.nulls.nulls += 1;
-                } else {
-                    self.nulls.present += 1;
-                }
+        if (resolver.spans[slot_nulls]) |span| {
+            self.seen.nulls = true;
+            if (isNull(line, span)) {
+                self.nulls.nulls += 1;
+            } else {
+                self.nulls.present += 1;
             }
         }
     }
@@ -386,51 +398,156 @@ fn isValidRecord(line: []const u8) bool {
     }
 }
 
-/// Resolves a dotted path inside `root`, or returns null when a step is absent.
+/// Collects the paths one record may need into their slots.
+fn wantedPaths(options: Options) [path_slots]?[]const u8 {
+    return .{
+        if (options.where) |where| where.path else null,
+        options.by,
+        options.unique,
+        options.range,
+        options.nulls,
+    };
+}
+
+/// One container still to walk, with the slots whose next step lives in it.
+const Frame = struct {
+    span: json_spans.Span,
+    wanted: u8,
+};
+
+/// Resolves every wanted path in one walk of each container.
 ///
-/// A path step whose value is not the expected container simply misses; that is
-/// the same as a missing field, not an error.
-fn extract(
+/// This replaces one root-to-leaf walk per path: the members of a container
+/// are tokenized once and matched against every path that reaches it, so the
+/// where path and each aggregation share their scans of common prefixes.
+/// A slot whose path is absent is ignored; its span stays null.
+///
+/// The walk is iterative with a fixed stack. Each live frame holds a
+/// nonempty, disjoint set of slots, so at most `path_slots` frames exist at
+/// once and no allocation is needed.
+const Resolver = struct {
     text: []const u8,
-    root: json_spans.Span,
-    path: []const u8,
-) json_spans.ScanError!?json_spans.Span {
-    var span = root;
-    var steps: PathIterator = .{ .text = path };
-    while (steps.next()) |step| {
-        const kind = json_spans.typeOf(text, span) orelse return null;
-        switch (step) {
-            .field => |name| {
-                if (!mem.eql(u8, kind, "object")) return null;
-                var cursor: u64 = span.start + 1;
-                var found: ?json_spans.Span = null;
-                while (try json_spans.nextChild(text, &cursor, null)) |child| {
-                    const key = child.key orelse continue;
-                    if (stringOrder(spanText(text, key), name) == .eq) {
-                        found = child.value;
-                        break;
-                    }
+    paths: [path_slots]?[]const u8,
+    steps: [path_slots]PathIterator = undefined,
+    spans: [path_slots]?json_spans.Span = undefined,
+
+    /// Fills `spans` for every path present in `paths`.
+    fn resolve(self: *Resolver) json_spans.ScanError!void {
+        for (&self.spans) |*span| span.* = null;
+        var root: u8 = 0;
+        for (self.paths, 0..) |path, slot| {
+            const text = path orelse continue;
+            self.steps[slot] = .{ .text = text };
+            root |= bit(slot);
+        }
+        var stack: [path_slots]Frame = undefined;
+        var depth: usize = 0;
+        stack[depth] = .{
+            .span = .{ .start = 0, .end = self.text.len },
+            .wanted = root,
+        };
+        depth += 1;
+        while (depth > 0) {
+            depth -= 1;
+            var frame = stack[depth];
+            // Consume one step per wanted slot; an exhausted path resolves here.
+            var pending: [path_slots]?Step = @splat(null);
+            var slot: usize = 0;
+            while (slot < path_slots) : (slot += 1) {
+                const mask = bit(slot);
+                if (frame.wanted & mask == 0) continue;
+                if (self.steps[slot].next()) |step| {
+                    pending[slot] = step;
+                } else {
+                    self.spans[slot] = frame.span;
+                    frame.wanted &= ~mask;
                 }
-                span = found orelse return null;
-            },
-            .index => |wanted| {
-                if (!mem.eql(u8, kind, "array")) return null;
-                var cursor: u64 = span.start + 1;
+            }
+            if (frame.wanted == 0) continue;
+            const kind = json_spans.typeOf(self.text, frame.span) orelse continue;
+            if (mem.eql(u8, kind, "object")) {
+                var cursor: u64 = frame.span.start + 1;
+                while (try json_spans.nextChild(self.text, &cursor, null)) |child| {
+                    const key = child.key orelse continue;
+                    const matched = self.matchFields(frame.wanted, pending, key);
+                    frame.wanted &= ~matched;
+                    if (matched != 0) {
+                        assert(depth < path_slots);
+                        stack[depth] = .{ .span = child.value, .wanted = matched };
+                        depth += 1;
+                    }
+                    if (frame.wanted == 0) break;
+                }
+            } else if (mem.eql(u8, kind, "array")) {
+                var cursor: u64 = frame.span.start + 1;
                 var position: u64 = 0;
-                var found: ?json_spans.Span = null;
-                while (try json_spans.nextChild(text, &cursor, null)) |child| {
-                    if (position == wanted) {
-                        found = child.value;
-                        break;
+                while (try json_spans.nextChild(self.text, &cursor, null)) |child| {
+                    const matched = matchIndexes(frame.wanted, pending, position);
+                    frame.wanted &= ~matched;
+                    if (matched != 0) {
+                        assert(depth < path_slots);
+                        stack[depth] = .{ .span = child.value, .wanted = matched };
+                        depth += 1;
                     }
                     position += 1;
+                    if (frame.wanted == 0) break;
                 }
-                span = found orelse return null;
-            },
+            }
         }
     }
-    return span;
-}
+
+    /// Returns the wanted slots whose next step is the field named by `key`.
+    fn matchFields(
+        self: *Resolver,
+        wanted: u8,
+        pending: [path_slots]?Step,
+        key: json_spans.Span,
+    ) u8 {
+        var matched: u8 = 0;
+        var slot: usize = 0;
+        while (slot < path_slots) : (slot += 1) {
+            const mask = bit(slot);
+            if (wanted & mask == 0) continue;
+            const step = pending[slot] orelse continue;
+            switch (step) {
+                .field => |name| {
+                    if (stringOrder(spanText(self.text, key), name) != .eq) continue;
+                    matched |= mask;
+                },
+                .index => {},
+            }
+        }
+        return matched;
+    }
+
+    /// Returns the wanted slots whose next step is the array index `position`.
+    fn matchIndexes(
+        wanted: u8,
+        pending: [path_slots]?Step,
+        position: u64,
+    ) u8 {
+        var matched: u8 = 0;
+        var slot: usize = 0;
+        while (slot < path_slots) : (slot += 1) {
+            const mask = bit(slot);
+            if (wanted & mask == 0) continue;
+            const step = pending[slot] orelse continue;
+            switch (step) {
+                .index => |index| {
+                    if (index != position) continue;
+                    matched |= mask;
+                },
+                .field => {},
+            }
+        }
+        return matched;
+    }
+
+    /// Returns the mask for one slot.
+    fn bit(slot: usize) u8 {
+        return @as(u8, 1) << @intCast(slot);
+    }
+};
 
 /// One step of a dotted field path.
 const Step = union(enum) {
@@ -486,6 +603,30 @@ fn parseOperator(text: []const u8) ?Operator {
     return null;
 }
 
+/// A `Where` resolved once per command.
+///
+/// The operator and the right-hand side's numeric, boolean and null forms no
+/// longer depend on the record, so they are parsed before the loop instead of
+/// on every record.
+const PreparedWhere = struct {
+    operator: ?Operator,
+    number: ?f64,
+    boolean: ?bool,
+    null_literal: bool,
+    value: []const u8,
+};
+
+/// Resolves `where`'s operator and comparison value once.
+fn prepareWhere(where: Where) PreparedWhere {
+    return .{
+        .operator = parseOperator(where.op),
+        .number = std.fmt.parseFloat(f64, where.value) catch null,
+        .boolean = parseBool(where.value),
+        .null_literal = mem.eql(u8, where.value, "null"),
+        .value = where.value,
+    };
+}
+
 /// Applies the where filter to one present field value.
 ///
 /// Numbers compare as f64, so a non-numeric right-hand side never matches a
@@ -493,13 +634,13 @@ fn parseOperator(text: []const u8) ?Operator {
 /// true and false, and null only with `=` and `!=`. Objects and arrays
 /// compare by raw bytes for equality only; ordering against them never
 /// matches.
-fn matchesWhere(line: []const u8, span: json_spans.Span, where: Where) bool {
-    const operator = parseOperator(where.op) orelse return false;
+fn matchesWhere(line: []const u8, span: json_spans.Span, where: PreparedWhere) bool {
+    const operator = where.operator orelse return false;
     const kind = json_spans.typeOf(line, span) orelse return false;
     const raw = spanText(line, span);
     if (mem.eql(u8, kind, "number")) {
         const field_value = std.fmt.parseFloat(f64, raw) catch return false;
-        const where_value = std.fmt.parseFloat(f64, where.value) catch return false;
+        const where_value = where.number orelse return false;
         return compareScalar(f64, field_value, where_value, operator);
     }
     if (mem.eql(u8, kind, "string")) {
@@ -507,7 +648,7 @@ fn matchesWhere(line: []const u8, span: json_spans.Span, where: Where) bool {
     }
     if (mem.eql(u8, kind, "boolean")) {
         const field_value = parseBool(raw) orelse return false;
-        const where_value = parseBool(where.value) orelse return false;
+        const where_value = where.boolean orelse return false;
         return switch (operator) {
             .eq => field_value == where_value,
             .ne => field_value != where_value,
@@ -515,10 +656,9 @@ fn matchesWhere(line: []const u8, span: json_spans.Span, where: Where) bool {
         };
     }
     if (mem.eql(u8, kind, "null")) {
-        const null_literal = mem.eql(u8, where.value, "null");
         return switch (operator) {
-            .eq => null_literal,
-            .ne => !null_literal,
+            .eq => where.null_literal,
+            .ne => !where.null_literal,
             else => false,
         };
     }
@@ -958,6 +1098,65 @@ test "distinct cap drops new values and flags overflow" {
     try expectEqual(@as(u64, @intCast(cap)), result.unique.?.distinct);
     try expectEqual(cap, result.unique.?.values.len);
     try expectEqual(cap, result.groups.len);
+}
+
+test "where with two aggregates shares one walk and skips a missing unique field" {
+    const records =
+        \\{"type":"user","sessionId":"a","message":{"role":"user"},"score":1}
+        \\{"type":"user","sessionId":"b","message":{"role":"user"},"score":2}
+        \\{"type":"user","message":{"role":"user"},"score":3}
+        \\{"type":"assistant","sessionId":"c","message":{"role":"user"},"score":4}
+        \\{"type":"user","sessionId":"a","message":{"role":"assistant"},"score":5}
+    ;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const result = try run(arena_state.allocator(), records, .{
+        .count = true,
+        .unique = "sessionId",
+        .by = "message.role",
+        .where = .{ .path = "type", .op = "=", .value = "user" },
+    }, null);
+
+    try expectEqual(@as(u64, 5), result.records);
+    try expectEqual(@as(u64, 0), result.bad_records);
+    try expectEqual(@as(u64, 4), result.matched);
+    try expectEqual(@as(u64, 4), result.count.?);
+    // The third record matches but has no sessionId: it counts as matched and
+    // as a group member, not as a unique value.
+    try expectEqual(@as(u64, 2), result.unique.?.distinct);
+    try expectEqual(@as(usize, 2), result.unique.?.values.len);
+    try expectEqualStrings("\"a\"", result.unique.?.values[0].value);
+    try expectEqual(@as(u64, 2), result.unique.?.values[0].count);
+    try expectEqualStrings("\"b\"", result.unique.?.values[1].value);
+    try expectEqual(@as(u64, 1), result.unique.?.values[1].count);
+    try expectEqual(@as(usize, 2), result.groups.len);
+    try expectEqualStrings("\"user\"", result.groups[0].value);
+    try expectEqual(@as(u64, 3), result.groups[0].count);
+    try expectEqualStrings("\"assistant\"", result.groups[1].value);
+    try expectEqual(@as(u64, 1), result.groups[1].count);
+}
+
+test "where on a nested path shares the walk with an aggregate" {
+    const records =
+        \\{"type":"user","sessionId":"a","message":{"role":"user"}}
+        \\{"type":"user","sessionId":"b","message":{"role":"user"}}
+        \\{"type":"user","sessionId":"c","message":{"role":"assistant"}}
+        \\{"type":"user","message":{"role":"user"}}
+    ;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const result = try run(arena_state.allocator(), records, .{
+        .count = true,
+        .unique = "sessionId",
+        .where = .{ .path = "message.role", .op = "=", .value = "user" },
+    }, null);
+
+    try expectEqual(@as(u64, 3), result.matched);
+    try expectEqual(@as(u64, 3), result.count.?);
+    // The fourth record matches but has no sessionId, so only a and b appear.
+    try expectEqual(@as(u64, 2), result.unique.?.distinct);
+    try expectEqualStrings("\"a\"", result.unique.?.values[0].value);
+    try expectEqualStrings("\"b\"", result.unique.?.values[1].value);
 }
 
 test "property: count, group and unique totals agree" {

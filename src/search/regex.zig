@@ -38,6 +38,8 @@ extern fn pcre2_compile_8(
     compile_context: ?*pcre2_compile_context,
 ) ?*pcre2_code;
 
+extern fn pcre2_jit_compile_8(code: *pcre2_code, options: u32) c_int;
+
 extern fn pcre2_code_free_8(code: *pcre2_code) void;
 
 extern fn pcre2_match_data_create_from_pattern_8(
@@ -70,6 +72,9 @@ const option_caseless: u32 = 0x0000_0008;
 
 /// `PCRE2_MULTILINE`: `^` and `$` also match around internal newlines.
 const option_multiline: u32 = 0x0000_0400;
+
+/// `PCRE2_JIT_COMPLETE`: JIT-compile the whole pattern, not just the start.
+const option_jit_complete: u32 = 0x0000_0001;
 
 /// `PCRE2_ERROR_NOMATCH`: the match call found nothing.
 const error_nomatch: c_int = -1;
@@ -181,6 +186,11 @@ pub const Regex = struct {
         );
         errdefer pcre2_code_free_8(code);
 
+        // JIT is an optimization, never a requirement: when compilation fails
+        // the interpreter still matches, and `pcre2_match_8` dispatches to the
+        // JIT automatically once the code was JIT-compiled.
+        _ = pcre2_jit_compile_8(code, option_jit_complete);
+
         const match_data = pcre2_match_data_create_from_pattern_8(code, null) orelse
             return error.OutOfMemory;
         return .{ .code = code, .match_data = match_data };
@@ -273,6 +283,27 @@ fn matchFailure(result: c_int) MatchError {
         error_no_memory => error.OutOfMemory,
         else => error.Internal,
     };
+}
+
+/// Matches `regex` through the interpreter even though its code is
+/// JIT-compiled, so tests can compare both engines on the same code object.
+fn interpretFind(regex: Regex, subject: []const u8, start: usize) !?Match {
+    // `PCRE2_NO_JIT`: force the interpreter for this match.
+    const option_no_jit: u32 = 0x0000_2000;
+    const result = pcre2_match_8(
+        regex.code,
+        subject.ptr,
+        subject.len,
+        start,
+        option_no_jit,
+        regex.match_data,
+        null,
+    );
+    if (result == error_nomatch) return null;
+    if (result < 0) return error.MatchFailed;
+
+    const ovector = pcre2_get_ovector_pointer_8(regex.match_data);
+    return .{ .start = @intCast(ovector[0]), .end = @intCast(ovector[1]) };
 }
 
 test "a plain pattern matches once, then reports nothing" {
@@ -396,4 +427,40 @@ test "an invalid pattern fails without diagnostics" {
         error.InvalidPattern,
         Regex.init(std.testing.allocator, "(", .{}, null),
     );
+}
+
+test "JIT and interpreter agree on matches, including a long subject" {
+    const gpa = std.testing.allocator;
+    const phrase = "lorem ipsum the quick brown fox ";
+    var long_buffer: [500 * phrase.len]u8 = undefined;
+    for (0..500) |i| {
+        @memcpy(long_buffer[i * phrase.len ..][0..phrase.len], phrase);
+    }
+    const long_subject: []const u8 = &long_buffer;
+    const cases = [_]struct { pattern: []const u8, subject: []const u8 }{
+        .{ .pattern = "(foo|bar)+", .subject = "xbarfoo" },
+        .{ .pattern = "(?=ab)a(b|c)", .subject = "zabczab" },
+        .{ .pattern = "a(b+)c\\1", .subject = "xabbcbby" },
+        .{ .pattern = "(?C1)x+", .subject = "axxbxx" },
+        .{ .pattern = "the\\s+\\w+", .subject = long_subject },
+    };
+
+    for (cases) |case| {
+        var regex = try Regex.init(gpa, case.pattern, .{}, null);
+        defer regex.deinit();
+
+        var start: usize = 0;
+        var matches: usize = 0;
+        while (start <= case.subject.len) {
+            const jit = try regex.find(case.subject, start);
+            const interpreted = try interpretFind(regex, case.subject, start);
+            try std.testing.expectEqual(interpreted, jit);
+
+            const found = jit orelse break;
+            matches += 1;
+            start = if (found.end > start) @intCast(found.end) else start + 1;
+        }
+        // Every case matches at least once; a no-match walk would prove nothing.
+        try std.testing.expect(matches > 0);
+    }
 }

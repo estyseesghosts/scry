@@ -328,6 +328,11 @@ pub const Tokenizer = struct {
         assert(self.at(start) == '"');
         self.index += 1;
         while (true) {
+            const rest = self.text[@intCast(self.index)..];
+            // Jump over the plain run to the next byte that needs attention:
+            // the closing quote, an escape's backslash, or a raw control
+            // byte, which JSON forbids unescaped.
+            self.index += indexOfStringStop(rest) orelse rest.len;
             const byte = self.at(self.index) orelse {
                 return fail(diagnostics, self.index, error.UnexpectedEnd);
             };
@@ -337,13 +342,8 @@ pub const Tokenizer = struct {
                     return .{ .start = start, .end = self.index };
                 },
                 '\\' => try self.parseEscape(diagnostics),
-                else => {
-                    // Control bytes must be escaped inside a JSON string.
-                    if (byte < 0x20) {
-                        return fail(diagnostics, self.index, error.InvalidString);
-                    }
-                    self.index += 1;
-                },
+                // The scan stops at nothing else, so this is a control byte.
+                else => return fail(diagnostics, self.index, error.InvalidString),
             }
         }
     }
@@ -574,6 +574,40 @@ fn isWhitespace(byte: u8) bool {
 fn isDigit(byte: ?u8) bool {
     const value = byte orelse return false;
     return value >= '0' and value <= '9';
+}
+
+/// Returns the offset of the first byte that ends a plain run inside a JSON
+/// string: the closing quote, an escape's backslash, or a raw control byte
+/// (below 0x20), which JSON forbids unescaped. Returns null if there is none.
+///
+/// Scans one machine word at a time. A zero byte is found with the classic
+/// `haszero` mask, and a byte below 0x20 with the `hasless` one: subtracting
+/// 0x20 borrows into a byte's high bit exactly when it was below 0x20 and had
+/// that bit clear. A word that trips any mask is rescanned byte by byte for
+/// the exact offset, so the masks only have to be exact about which word.
+fn indexOfStringStop(bytes: []const u8) ?usize {
+    const word_len = @sizeOf(usize);
+    const ones = std.math.maxInt(usize) / 255;
+    const high = ones * 128;
+    var offset: usize = 0;
+    while (offset + word_len <= bytes.len) : (offset += word_len) {
+        const word = std.mem.readInt(usize, bytes[offset..][0..word_len], .little);
+        const control = (word -% ones * 0x20) & ~word & high;
+        const quote = zeroBytes(word ^ ones * 0x22);
+        const backslash = zeroBytes(word ^ ones * 0x5c);
+        if (control | quote | backslash != 0) break;
+    }
+    while (offset < bytes.len) : (offset += 1) {
+        const byte = bytes[offset];
+        if (byte == '"' or byte == '\\' or byte < 0x20) return offset;
+    }
+    return null;
+}
+
+/// Returns a word mask with the high bit of every zero byte of `word` set.
+fn zeroBytes(word: usize) usize {
+    const ones = std.math.maxInt(usize) / 255;
+    return (word -% ones) & ~word & ones * 128;
 }
 
 /// Returns whether the cursor is at a container's first child, judged by
@@ -906,6 +940,67 @@ test "invalid strings are rejected" {
     };
     for (invalid) |text| try expectError(error.InvalidString, drainText(text));
     try expectError(error.UnexpectedEnd, drainText("\"\\u12"));
+}
+
+test "long plain string round-trips" {
+    const gpa = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.append(gpa, '"');
+    try text.appendNTimes(gpa, 'a', 4096);
+    try text.append(gpa, '"');
+    var tokenizer = Tokenizer.init(text.items);
+    const token = (try tokenizer.next(null)) orelse return error.TestUnexpectedResult;
+    try expectEqual(Kind.string, token.kind);
+    try expectEqualStrings(text.items, tokenText(text.items, token));
+}
+
+test "escapes interrupt long runs and still parse" {
+    const gpa = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.append(gpa, '"');
+    try text.appendNTimes(gpa, 'a', 200);
+    try text.appendSlice(gpa, "\\\"");
+    try text.appendNTimes(gpa, 'b', 200);
+    try text.appendSlice(gpa, "\\\\");
+    try text.appendNTimes(gpa, 'c', 200);
+    try text.appendSlice(gpa, "\\n");
+    try text.appendNTimes(gpa, 'd', 200);
+    try text.appendSlice(gpa, "\\ud83d\\ude00");
+    try text.appendNTimes(gpa, 'e', 200);
+    try text.append(gpa, '"');
+    var tokenizer = Tokenizer.init(text.items);
+    const token = (try tokenizer.next(null)) orelse return error.TestUnexpectedResult;
+    try expectEqual(Kind.string, token.kind);
+    try expectEqualStrings(text.items, tokenText(text.items, token));
+}
+
+test "raw control byte in a skipped run is rejected" {
+    const gpa = std.testing.allocator;
+    const prefixes = [_]usize{ 0, 7, 8, 9, 63, 64, 100 };
+    for (prefixes) |prefix| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(gpa);
+        try text.append(gpa, '"');
+        try text.appendNTimes(gpa, 'a', prefix);
+        try text.append(gpa, 0x01);
+        try text.appendNTimes(gpa, 'a', 20);
+        try text.append(gpa, '"');
+        var diagnostics: Diagnostics = .{};
+        var tokenizer = Tokenizer.init(text.items);
+        try expectError(error.InvalidString, tokenizer.next(&diagnostics));
+        try expectEqual(@as(u64, prefix + 1), diagnostics.offset);
+    }
+}
+
+test "unterminated long string is rejected" {
+    const gpa = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.append(gpa, '"');
+    try text.appendNTimes(gpa, 'a', 4096);
+    try expectError(error.UnexpectedEnd, drainText(text.items));
 }
 
 test "numbers with signs, fractions and exponents" {

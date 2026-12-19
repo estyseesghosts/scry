@@ -170,6 +170,35 @@ five runs: outline 184.0 ms, query count 156.2 ms, find 68.2 ms. Against the
 release numbers (21.9, 9.9, 12.9 ms) that is roughly 8x, 16x and 5x. Release
 matters.
 
+## Before and after the 2026-12 performance pass
+
+Four fixes landed in one tree: PCRE2 now runs JIT-compiled, JSON string
+scanning goes a word at a time, a query aggregate extracts in one traversal
+instead of one per clause, and the log adapter allocates per template instead
+of per line.
+
+Measured on corpus A (the 11 MB transcript, read-only) on the same 32-core
+x86-64 Linux machine, the new binary a ReleaseSafe build, every command with
+`--no-cache`. Each figure is the minimum of seven runs after one warmup; RSS
+is the peak of a single run.
+
+| scenario | before min ms | after min ms | delta | RSS before → after (MiB) |
+| --- | --- | --- | --- | --- |
+| regex-find | 11.4 | 10.7 | -6% | 15.9 → 15.9 |
+| literal-find | 7.2 | 7.6 | +6% | 13.6 → 13.1 |
+| json-query | 7.8 | 6.5 | -17% | 13.1 → 12.9 |
+| query-aggregate | 11.5 | 10.6 | -8% | 13.1 → 13.2 |
+| log-outline | 147.7 | 135.5 | -8% | 61.1 → 31.4 |
+| regex-scan | 14.1 | 8.8 | -38% | 13.8 → 13.9 |
+
+The regex fixes move the most: `regex-scan` drops 38% on a full-file scan,
+while the capped `regex-find` gains only 6% because it stops at 100 matches;
+`json-query` drops 17% from the fused string scan and `query-aggregate` 8%
+from the single traversal. `log-outline` gains 8% in time and halves its peak
+RSS, 61.1 to 31.4 MiB, from the per-template log allocation, and
+`literal-find`, which no fix targets, lands within noise at +6% on a 7 ms
+minimum.
+
 ## What did not hold
 
 The union key schema gap is real: one `scry outline` does not tell you every
