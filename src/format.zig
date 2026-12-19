@@ -8,10 +8,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const binary = @import("formats/binary.zig");
+const csv = @import("formats/csv.zig");
 const json_tree = @import("formats/json_tree.zig");
 const jsonl = @import("formats/jsonl.zig");
+const log = @import("formats/log.zig");
 const markdown = @import("formats/markdown.zig");
 const text = @import("formats/text.zig");
+const transcript = @import("formats/transcript.zig");
 const Source = @import("Source.zig");
 const unit = @import("Unit.zig");
 const Unit = unit.Unit;
@@ -58,6 +62,7 @@ const extension_table = [_]struct { extension: []const u8, format: Format }{
     .{ .extension = ".tsv", .format = .csv },
     .{ .extension = ".log", .format = .log },
     .{ .extension = ".txt", .format = .text },
+    .{ .extension = ".transcript", .format = .transcript },
     .{ .extension = ".zig", .format = .code },
     .{ .extension = ".c", .format = .code },
     .{ .extension = ".h", .format = .code },
@@ -74,14 +79,20 @@ const extension_table = [_]struct { extension: []const u8, format: Format }{
 /// Resolution order:
 ///
 /// 1. The file extension, matched case-insensitively against the known table.
+///    A `.txt` extension still yields a transcript when the content has role
+///    prefixes.
 /// 2. The first non-whitespace byte after an optional BOM: `{` is JSONL when
 ///    every non-blank line starts with `{` and there are at least two, and
 ///    JSON otherwise; `[` is JSON; `#` is markdown.
 /// 3. Valid UTF-8 with at least `printable_percent_min` percent printable
-///    bytes is text; empty content counts as text.
+///    bytes is a transcript when role prefixes are present, and text
+///    otherwise; empty content counts as text.
 /// 4. Everything else is binary.
 pub fn detect(path: []const u8, content: []const u8) Format {
-    if (formatFromExtension(path)) |format| return format;
+    if (formatFromExtension(path)) |format| {
+        if (format == .text and transcript.looksLikeTranscript(content)) return .transcript;
+        return format;
+    }
     const body = bodyAfterPrefix(content);
     if (body.len > 0) {
         switch (body[0]) {
@@ -92,7 +103,10 @@ pub fn detect(path: []const u8, content: []const u8) Format {
         }
     }
     if (!Source.isUtf8(content)) return .binary;
-    if (printablePercent(content) >= printable_percent_min) return .text;
+    if (printablePercent(content) >= printable_percent_min) {
+        if (transcript.looksLikeTranscript(content)) return .transcript;
+        return .text;
+    }
     return .binary;
 }
 
@@ -100,9 +114,8 @@ pub fn detect(path: []const u8, content: []const u8) Format {
 ///
 /// `format_override` wins over detection when it is not null. The returned
 /// unit and everything reachable from it live in `arena`; `src` must outlive
-/// them. The text, markdown, JSON and JSONL adapters are implemented now;
-/// every other format returns `error.UnsupportedFormat` until its milestone
-/// lands.
+/// them. Every format but code has an adapter; code returns
+/// `error.UnsupportedFormat` until its milestone lands.
 pub fn buildRoot(
     arena: Allocator,
     src: *const Source,
@@ -114,7 +127,11 @@ pub fn buildRoot(
         .markdown => markdown.buildRoot(arena, src),
         .json => json_tree.buildRoot(arena, src),
         .jsonl => jsonl.buildRoot(arena, src),
-        .csv, .log, .transcript, .code, .binary => error.UnsupportedFormat,
+        .csv => csv.buildRoot(arena, src),
+        .log => log.buildRoot(arena, src),
+        .transcript => transcript.buildRoot(arena, src),
+        .code => error.UnsupportedFormat,
+        .binary => binary.buildRoot(arena, src),
     };
 }
 
@@ -204,6 +221,7 @@ test "detect prefers a known extension" {
         .{ .path = "a.csv", .content = "", .format = .csv },
         .{ .path = "a.tsv", .content = "", .format = .csv },
         .{ .path = "a.log", .content = "", .format = .log },
+        .{ .path = "a.transcript", .content = "", .format = .transcript },
         .{ .path = "a.txt", .content = "\xFF", .format = .text },
         .{ .path = "a.zig", .content = "", .format = .code },
         .{ .path = "a.tsx", .content = "", .format = .code },
@@ -260,14 +278,45 @@ test "buildRoot dispatches and rejects unimplemented formats" {
     try std.testing.expectEqual(unit.UnitKind.array, jsonl_root.kind);
     try std.testing.expectEqual(@as(?u64, 2), jsonl_root.meta.element_count);
 
-    try std.testing.expectError(error.UnsupportedFormat, buildRoot(arena, &src, .csv));
+    var csv_src = try testSource(arena, "a.csv", "name,v\n1,2\n");
+    const csv_root = try buildRoot(arena, &csv_src, null);
+    try std.testing.expectEqual(unit.UnitKind.array, csv_root.kind);
+    try std.testing.expectEqual(@as(?u64, 1), csv_root.meta.element_count);
+
+    var log_src = try testSource(arena, "a.log", "2026-12-19T08:00:04Z INFO started\n");
+    const log_root = try buildRoot(arena, &log_src, null);
+    try std.testing.expectEqual(unit.UnitKind.file, log_root.kind);
+    try std.testing.expectEqual(@as(?u64, 1), log_root.meta.element_count);
+
+    var transcript_src = try testSource(arena, "a.transcript", "user: hi\nassistant: hello\n");
+    const transcript_root = try buildRoot(arena, &transcript_src, null);
+    try std.testing.expectEqual(unit.UnitKind.file, transcript_root.kind);
+    try std.testing.expectEqual(@as(?u64, 2), transcript_root.meta.element_count);
+
+    var binary_src = try testSource(arena, "a.bin", "\x89PNG\r\n\x1a\n");
+    const binary_root = try buildRoot(arena, &binary_src, null);
+    try std.testing.expectEqual(unit.UnitKind.file, binary_root.kind);
+    try std.testing.expectEqualStrings("png", binary_root.meta.type_name.?);
+
+    try std.testing.expectError(error.UnsupportedFormat, buildRoot(arena, &src, .code));
+}
+
+test "detect sniffs transcripts before the text fallback" {
+    const transcript_text = "user: hi\nassistant: hello\n";
+    try std.testing.expectEqual(Format.transcript, detect("-", transcript_text));
+    try std.testing.expectEqual(Format.transcript, detect("notes.txt", transcript_text));
+    try std.testing.expectEqual(Format.text, detect("-", "plain words\n"));
 }
 
 test {
     // The adapter files live under `formats/`, so referencing them here is
     // what includes their tests when this file is the test root.
+    _ = @import("formats/binary.zig");
+    _ = @import("formats/csv.zig");
     _ = @import("formats/json_tree.zig");
     _ = @import("formats/jsonl.zig");
+    _ = @import("formats/log.zig");
     _ = @import("formats/markdown.zig");
     _ = @import("formats/text.zig");
+    _ = @import("formats/transcript.zig");
 }

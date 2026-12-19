@@ -2,12 +2,12 @@
 //! turns every failure into a diagnostic and an exit code.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 
 const cli = @import("cli.zig");
 const common = @import("commands/common.zig");
 const find = @import("commands/find.zig");
 const outline = @import("commands/outline.zig");
+const query = @import("commands/query.zig");
 const slice = @import("commands/slice.zig");
 
 const version = "0.0.0";
@@ -32,7 +32,7 @@ pub fn main(init: std.process.Init) !void {
         .outline => |outline_command| try outline.run(arena, io, outline_command),
         .slice => |slice_command| try slice.run(arena, io, slice_command),
         .find => |find_command| try find.run(arena, io, find_command),
-        .query => try notImplemented(arena, io, "query"),
+        .query => |query_command| try query.run(arena, io, query_command),
         .help => blk: {
             try print(io, cli.usage_text);
             break :blk 0;
@@ -43,20 +43,6 @@ pub fn main(init: std.process.Init) !void {
         },
     };
     if (code != 0) std.process.exit(code);
-}
-
-/// Reports a verb that has not landed yet and returns exit code 2.
-fn notImplemented(
-    arena: Allocator,
-    io: std.Io,
-    verb: []const u8,
-) common.RunError!u8 {
-    return common.fail(
-        io,
-        .usage,
-        try std.fmt.allocPrint(arena, "{s} is not implemented yet", .{verb}),
-        &.{"outline and slice are available today"},
-    );
 }
 
 /// Writes `text` to stdout and flushes it.
@@ -73,5 +59,6 @@ test {
     _ = @import("commands/common.zig");
     _ = @import("commands/find.zig");
     _ = @import("commands/outline.zig");
+    _ = @import("commands/query.zig");
     _ = @import("commands/slice.zig");
 }
