@@ -1,0 +1,4 @@
+# build artifacts and sidecar temp files
+.zig-cache/
+zig-out/
+*.tmp-*
